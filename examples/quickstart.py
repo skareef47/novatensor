@@ -10,12 +10,20 @@ working, because NovaTensor never sees it.
 BEFORE                                  AFTER
 ------                                  -----
                                         result = nt.tune(model, opt, loss_fn, loader)
+                                        result.prepare(model)
+
 for x, y in loader:                     for x, y in loader:
+                                            x = result.input(x)
     opt.zero_grad()                         opt.zero_grad()
     out = model(x)                          with result.autocast():
     loss = loss_fn(out, y)                      loss = loss_fn(model(x), y)
     loss.backward()                         result.backward(loss)
     opt.step()                              result.step(opt)
+
+`prepare` applies the one-off parts: memory format and global backend flags.
+`input` applies the per-batch part. Both are needed, and applying only one is
+worse than applying neither -- a model in channels_last fed NCHW batches makes
+cuDNN transpose every input.
 """
 
 from __future__ import annotations
@@ -88,6 +96,9 @@ def train(model, optimizer, loss_fn, loader, result=None) -> tuple[float, float]
     start = time.perf_counter()
     last = 0.0
 
+    if result is not None:
+        result.prepare(model)
+
     for _ in range(EPOCHS):
         for x, y in loader:
             optimizer.zero_grad(set_to_none=True)
@@ -96,6 +107,7 @@ def train(model, optimizer, loss_fn, loader, result=None) -> tuple[float, float]
                 loss.backward()
                 optimizer.step()
             else:
+                x = result.input(x)
                 with result.autocast():
                     loss = loss_fn(model(x), y)
                 result.backward(loss)
@@ -141,6 +153,7 @@ def main() -> int:
     print(f"  + NovaTensor  : {tuned_s:6.2f}s   final loss {tuned_loss:.4f}")
 
     print()
+    print(f"  configuration applied : {result.winning_name}")
     print(f"  end-to-end wall clock: {plain_s / tuned_s:.2f}x")
     print(f"  predicted from tuning: {result.expected_speedup:.2f}x")
     delta = abs(plain_s / tuned_s - result.expected_speedup)

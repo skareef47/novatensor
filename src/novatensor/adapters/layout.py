@@ -1,0 +1,86 @@
+"""channels_last memory format.
+
+PyTorch stores 4D activations as NCHW by default: all of channel 0's pixels,
+then all of channel 1's, and so on. Tensor-core convolution kernels want NHWC --
+every channel's value for one pixel adjacent in memory -- so with the default
+layout cuDNN inserts transposes around each convolution. Converting the model
+and inputs once removes those transposes for the whole network.
+
+Two properties make this a good second optimization:
+
+* It composes with mixed precision rather than competing with it. The transposes
+  it removes are specifically those feeding tensor-core kernels, so the two are
+  worth more together than apart.
+* It changes no arithmetic, only memory order. Convolution reductions may
+  accumulate in a different sequence, so results are not bit-identical, but the
+  deviation should sit at float32 round-off -- which makes this the first
+  candidate with any prospect of passing at conservative risk.
+
+It is also narrow: with no 4D parameters there is nothing to convert, and
+applying it anyway costs a conversion for no benefit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class LayoutSupport:
+    """Whether channels_last is worth trying for a particular model."""
+
+    applicable: bool
+    reason: str
+    conv_layers: int = 0
+
+
+def inspect_model(model) -> LayoutSupport:
+    """Decide whether this model can benefit from channels_last.
+
+    The test is for 4D parameters rather than for `nn.Conv2d` specifically, so
+    custom layers holding 4D weights are detected too -- this package should not
+    assume the user's architecture is built from standard modules.
+    """
+    four_d = sum(1 for p in model.parameters() if p.dim() == 4)
+    if four_d == 0:
+        return LayoutSupport(
+            False,
+            "no 4D parameters, so there is no spatial layout to change "
+            "(channels_last applies to convolutional models)",
+        )
+    return LayoutSupport(True, f"{four_d} 4D parameter tensors found", four_d)
+
+
+#: Expected direction deviation from reordering float32 reductions. Convolution
+#: accumulates in a different sequence under NHWC, so results differ at the
+#: level of float32 round-off rather than being bit-identical.
+FP32_REORDER_FLOOR = 2.0**-23
+
+
+def apply_to_model(model) -> None:
+    """Convert a model's 4D parameters to channels_last, in place."""
+    import torch
+
+    model.to(memory_format=torch.channels_last)
+
+
+def restore_model(model) -> None:
+    """Convert a model back to the default contiguous layout, in place."""
+    import torch
+
+    model.to(memory_format=torch.contiguous_format)
+
+
+def apply_to_input(x: Any) -> Any:
+    """Return a channels_last view of a 4D input tensor; other inputs unchanged.
+
+    Both the model and its inputs must be converted. Converting only the model
+    leaves cuDNN transposing every input batch, which can be slower than not
+    converting at all -- a partial application is worse than none.
+    """
+    import torch
+
+    if hasattr(x, "dim") and x.dim() == 4:
+        return x.contiguous(memory_format=torch.channels_last)
+    return x

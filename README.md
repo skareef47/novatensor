@@ -41,37 +41,80 @@ pretending otherwise would be the fastest way to waste a year.
 
 ## Measured results
 
-Mixed precision on an **RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch
-2.4.1+cu124), small conv net, batch 128 at 32x32, 30 timed steps after 5 warmup:
+**RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch 2.4.1+cu124), small conv
+net, batch 128 at 32x32, 30 timed steps after warmup. Baseline fp32: 33.4-34.3
+ms/step, measurement noise 0.2-0.4%.
 
-| configuration | ms/step | speedup (95% CI) | peak VRAM | gradient direction deviation |
-| --- | --- | --- | --- | --- |
-| fp32 baseline | 33.50 | -- | 0.32 GB | -- |
-| bf16 autocast | 20.59 | 1.627x [1.623, 1.631] | 0.20 GB (-38%) | 6.21e-03 (1.6x its floor) |
-| fp16 autocast + loss scaling | 20.08 | **1.668x** [1.656, 1.674] | 0.20 GB (-38%) | 7.83e-04 (0.8x its floor) |
+| configuration | ms/step | speedup | peak VRAM |
+| --- | --- | --- | --- |
+| fp32 baseline | 34.31 | -- | 0.32 GB |
+| channels_last alone | 128.10 | **0.268x** | 0.32 GB |
+| bf16 autocast | 20.79 | 1.650x | 0.20 GB (-37%) |
+| **bf16 autocast + channels_last** | **17.61** | **1.948x** | 0.20 GB (-37%) |
+| fp16 autocast + loss scaling | 20.15 | 1.702x | 0.20 GB (-37%) |
+| fp16 + channels_last | 105.54 | 0.325x | 0.20 GB (-37%) |
+| cudnn.benchmark alone | 34.01 | 0.979-1.009x | 0.32 GB |
 
-Two findings worth recording:
+End-to-end through a real DataLoader, two epochs, `nt.tune()` choosing
+automatically: **1.94x wall clock against a 1.93x prediction** -- a 0.00x
+prediction error.
 
-**FP16 beat BF16 on both speed and numerical fidelity here.** BF16 has 8
-mantissa bits against FP16's 10, buying FP32's exponent range by spending
-precision. Once loss scaling removes FP16's underflow problem, FP16 is simply
-the more accurate of the two. The common advice to prefer BF16 on Ampere comes
-from large-scale training, where gradient magnitudes span a range no single loss
-scale can cover; at this scale that pressure does not exist.
+### Optimizations do not compose arithmetically
 
-**torch.compile is unavailable on this machine** -- no MSVC `cl.exe` on PATH, so
-Inductor cannot build kernels. This is detected up front rather than surfacing
-as a crash several minutes into a run.
+This is the result that shaped the package's design. Measured alone,
+`channels_last` is a severe regression at 0.268x. Combined with bf16 it is the
+best configuration available at 1.948x. The product of the two separately
+measured speedups predicts **0.42x** -- wrong by a factor of 4.5, and it would
+have discarded the winner.
 
-**Reproducibility.** Across four independent runs the bf16 speedup measured
-1.620x, 1.629x, 1.627x and 1.632x -- a spread of 0.7% -- and the fp16 gradient
-direction deviation reproduced to three significant figures (7.83e-04, 7.84e-04).
-Run-to-run stability of that order is what makes the confidence intervals above
-meaningful rather than decorative.
+The cause is that `channels_last` is not an independent speedup but a
+precondition. NHWC layout exists to feed tensor-core kernels; without reduced
+precision there are no tensor-core kernels to feed, so cuDNN takes a poor NHWC
+fp32 path and the layout conversion is paid for nothing.
+
+Interactions like this cannot be inferred from component measurements, which is
+why NovaTensor enumerates the combination lattice and measures each point rather
+than composing results.
+
+### Two findings we could not explain
+
+**fp16 + channels_last is 6x slower than bf16 + channels_last** (105.5 ms vs
+17.6 ms) with identical memory layout. The hypothesis was cuDNN algorithm
+selection, since `cudnn.benchmark` is off by default and uses a heuristic. That
+was tested and **rejected**: enabling autotuning changed nothing (105.5 ms ->
+107.0 ms). The cause remains unknown. It does not affect correctness -- the
+measurement rejects the configuration -- but it is unexplained.
+
+**`cudnn.benchmark` is slightly harmful here**, measuring 0.979-1.009x alone and
+consistently ~0.7% worse in every combination, with non-overlapping confidence
+intervals. With fixed input shapes cuDNN's heuristic already chooses well, and
+autotuning only adds overhead.
+
+### Convergence
+
+5 seeds x 300 steps per configuration, 25% label noise to give the loss a
+non-trivial floor. Judged against the standard error of the mean, not the range.
+
+| configuration | effect on final loss | in standard errors | rate to target |
+| --- | --- | --- | --- |
+| bf16 + channels_last | -0.0317 | -0.42 | 1.03x |
+| fp16 | +0.0365 | +0.46 | 1.04x |
+| fp16 + channels_last | +0.0452 | +0.62 | 1.05x |
+| bf16 | -0.0658 | -1.02 | 1.00x |
+
+All four are indistinguishable from fp32 at a sensitivity of roughly 0.13-0.16
+in final loss. That is a weaker claim than "no effect", and the two should not
+be conflated: effects smaller than that would not have been detected.
+
+Note that these estimates are unstable at this seed count. An earlier 7-seed run
+put fp16 at +1.62 standard errors and bf16 at -0.24; here they are +0.46 and
+-1.02. The ordering reversed, so neither reading distinguishes these
+configurations on convergence. bf16 + channels_last is the default because it is
+the fastest, not because it converges better.
 
 These are measurements from one model at one batch size on one GPU. They are not
-a general claim, and NovaTensor's whole point is that the same measurement is
-repeated on whatever machine it runs on.
+a general claim -- the point of the package is that the same measurement is
+repeated wherever it runs.
 
 ## Status
 
@@ -85,11 +128,15 @@ Early development. What exists and is tested:
 - `novatensor.capabilities` — hardware and software probing, including whether
   `torch.compile` can actually build on this machine.
 - `novatensor.adapters` — timing probes with correct CUDA synchronisation,
-  state snapshot/restore, gradient-equivalence checking, and the AMP candidates.
-- `scripts/trial_amp.py` — an end-to-end trial producing the table above.
+  state snapshot/restore (weights, optimizer, RNG, memory format and global
+  cuDNN flags), gradient-equivalence checking, and the optimization lattice.
+- `novatensor.tune` — the `nt.tune()` entry point, which measures every
+  configuration and returns the winner applied to the user's own loop.
+- `scripts/` — `trial_all.py` (the full lattice), `trial_convergence.py`
+  (multi-seed convergence), `trial_amp.py` (mixed precision alone).
+- `examples/quickstart.py` — the five-line integration, end to end.
 
-Not yet built: batch-size search, DataLoader tuning, `channels_last`, and the
-`nt.tune()` entry point that applies winning configurations to a user's own loop.
+Not yet built: batch-size search and DataLoader tuning.
 
 ## What measuring correctly turned out to require
 
@@ -114,6 +161,32 @@ by tests:
 A fourth issue was a mis-calibrated threshold rather than a bug: a fixed
 deviation limit cannot be fair to two formats of different precision, so
 candidates are now judged against their own mantissa floor.
+
+The convergence comparison repeated the pattern twice more:
+
+5. **Comparing against the run-to-run range** made the test *less* sensitive as
+   seeds were added, because a range can only grow with sample size. Going from
+   3 to 7 seeds moved the reported sensitivity from 0.3219 to 0.3653, making the
+   advice "add seeds to tighten this" exactly backwards. Replaced with the
+   standard error of the mean, which falls as 1/sqrt(n). The curve-divergence
+   statistic had the same defect as a maximum over seeds, and is now a median.
+6. **A task that everything converges on proves nothing.** The first convergence
+   run had every configuration reach loss 0.0004 by memorising its data, and
+   returned SAFE -- as it would have for a broken optimization. Label noise now
+   gives the loss a non-trivial floor, and the comparison refuses to issue a
+   verdict when the baseline converges below 1e-3.
+
+The common thread: **every one of these was a flaw in the measurement, not in
+the optimization.** Mixed precision worked correctly from the first run and
+reported ~1.62x every time. What took six iterations was building something
+trustworthy enough to say so.
+
+A related class of bug, found while adding `channels_last`: state that no
+value-based check can see. `model.to(memory_format=...)` changes tensor strides,
+and `load_state_dict` preserves the destination's layout, so restoring a state
+dict does not undo a layout change. `torch.backends.cudnn.benchmark` is
+process-global and leaks into the user's own training after tuning returns. Both
+are snapshotted explicitly and verified restored at the end of every trial run.
 
 ## Design: why the core has no torch dependency
 

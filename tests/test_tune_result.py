@@ -184,3 +184,47 @@ def test_trial_describe_is_readable():
         "[KEEP] bf16: accepted: 1.63x faster"
     )
     assert trial("fp16", False, reason="rejected: NaN").describe().startswith("[SKIP]")
+
+
+# --- the full configuration lattice, not just precision -------------------
+
+def test_prepare_and_input_are_no_ops_without_a_config():
+    """Code using the full API must still run where nothing was accepted."""
+    r = TuneResult(capabilities=caps())
+    sentinel = object()
+    assert r.prepare(sentinel) is sentinel
+    assert r.input(sentinel) is sentinel
+    assert r.channels_last is False
+    assert r.winning_name == "fp32 baseline"
+
+
+def test_channels_last_is_reported_from_the_winning_config():
+    from novatensor.adapters.amp import BF16
+    from novatensor.adapters.configs import TrainingConfig
+
+    r = TuneResult(capabilities=caps())
+    r.config = TrainingConfig(amp=BF16, channels_last=True)
+    assert r.channels_last
+    assert r.winning_name == "bf16 autocast + channels_last"
+
+
+def test_input_passes_through_when_layout_was_not_accepted():
+    from novatensor.adapters.amp import BF16
+    from novatensor.adapters.configs import TrainingConfig
+
+    r = TuneResult(capabilities=caps())
+    r.config = TrainingConfig(amp=BF16, channels_last=False)
+    sentinel = object()
+    assert r.input(sentinel) is sentinel
+
+
+def test_report_names_the_winning_combination():
+    from novatensor.adapters.amp import BF16
+    from novatensor.adapters.configs import TrainingConfig
+
+    r = TuneResult(capabilities=caps(), baseline_ms_per_step=34.31)
+    r.config = TrainingConfig(amp=BF16, channels_last=True)
+    r.trials = [trial("bf16 autocast + channels_last", True, 1.948)]
+    text = r.report()
+    assert "bf16 autocast + channels_last" in text
+    assert "1.95x" in text

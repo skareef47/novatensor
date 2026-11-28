@@ -64,7 +64,8 @@ class TuneResult:
     capabilities: Capabilities
     trials: list[Trial] = field(default_factory=list)
     baseline_ms_per_step: float | None = None
-    #: Populated when a precision optimization was accepted.
+    #: The winning configuration, or None when nothing was accepted.
+    config: Any | None = None
     _autocast_dtype: Any | None = None
     _scaler: Any | None = None
 
@@ -87,6 +88,45 @@ class TuneResult:
             if t.steady is not None:
                 best = max(best, t.steady.speedup)
         return best
+
+    @property
+    def winning_name(self) -> str:
+        return self.config.name if self.config is not None else "fp32 baseline"
+
+    @property
+    def channels_last(self) -> bool:
+        return bool(self.config is not None and self.config.channels_last)
+
+    def prepare(self, model: Any) -> Any:
+        """Apply the one-off parts of the winning configuration to a model.
+
+        Converts memory format and sets global backend flags. Call once before
+        training; calling it twice is harmless. A no-op when nothing was
+        accepted, so the same code runs on a machine where no optimization won.
+
+        Kept separate from :meth:`input` because the model conversion is a
+        one-off that belongs outside the training loop, while input conversion
+        happens every step. Converting only one of the two is worse than
+        converting neither: cuDNN then transposes every batch.
+        """
+        if self.config is None:
+            return model
+        import torch
+
+        from novatensor.adapters import layout
+
+        if self.config.channels_last:
+            layout.apply_to_model(model)
+        torch.backends.cudnn.benchmark = bool(self.config.cudnn_benchmark)
+        return model
+
+    def input(self, x: Any) -> Any:
+        """Convert one batch's inputs to the winning layout. No-op otherwise."""
+        if not self.channels_last:
+            return x
+        from novatensor.adapters import layout
+
+        return layout.apply_to_input(x)
 
     @contextlib.contextmanager
     def autocast(self) -> Iterator[None]:
@@ -133,7 +173,8 @@ class TuneResult:
             lines.append("  " + t.describe())
         if self.accepted:
             lines.append(
-                f"  expected speedup: {self.expected_speedup:.2f}x (measured here)"
+                f"  applying {self.winning_name}: "
+                f"{self.expected_speedup:.2f}x (measured here)"
             )
         else:
             lines.append("  nothing accepted; your configuration is unchanged")
@@ -177,7 +218,9 @@ def tune(
     """
     import torch
 
-    from novatensor.adapters import amp as amp_adapter
+    from novatensor.adapters import configs as cfg
+    from novatensor.adapters import layout
+    from novatensor.adapters.configs import TrainingConfig
     from novatensor.adapters.equivalence import check_equivalence
     from novatensor.adapters.timing import fixed_batches, preserved, probe_steps
 
@@ -200,23 +243,21 @@ def tune(
         for b in batches
     ]
 
-    candidates = amp_adapter.candidates_for(caps)
+    candidates = cfg.enumerate_configs(caps, model)
     if not candidates:
         say("no applicable optimizations on this hardware; nothing to change")
         return result
+    say(f"measuring {len(candidates)} configurations")
 
     # ---- baseline, from a warmed-up state so it matches the candidates ----
+    baseline_cfg = TrainingConfig()
     with preserved(model, optimizer):
-        warm = amp_adapter.make_batch_step(
-            model, optimizer, loss_fn, device, candidate=None
-        )
+        warm = cfg.make_step(model, optimizer, loss_fn, device, baseline_cfg)
         for i in range(warmup_steps):
             warm(batches[i % len(batches)])
 
         base = probe_steps(
-            amp_adapter.make_step_fn(
-                model, optimizer, loss_fn, batches, device, candidate=None
-            ),
+            cfg.indexed(warm, batches),
             timing_warmup + measure_steps,
             label="fp32",
             device_type=device_type,
@@ -234,9 +275,11 @@ def tune(
     # ---- candidates ----
     for cand in candidates:
         with preserved(model, optimizer):
-            warm = amp_adapter.make_batch_step(
-                model, optimizer, loss_fn, device, candidate=None
-            )
+            cfg.apply_globals(cand)
+            if cand.channels_last:
+                layout.apply_to_model(model)
+
+            warm = cfg.make_step(model, optimizer, loss_fn, device, cand)
             for i in range(warmup_steps):
                 warm(batches[i % len(batches)])
 
@@ -244,31 +287,34 @@ def tune(
                 model,
                 optimizer,
                 batches[:equivalence_batches],
-                reference_step=amp_adapter.make_batch_step(
-                    model, optimizer, loss_fn, device,
-                    candidate=None, backward_only=True,
+                reference_step=cfg.make_step(
+                    model, optimizer, loss_fn, device, baseline_cfg,
+                    backward_only=True,
                 ),
-                candidate_step=amp_adapter.make_batch_step(
-                    model, optimizer, loss_fn, device,
-                    candidate=cand, scaler=None, backward_only=True,
-                    manual_scale=cand.equiv_scale,
+                candidate_step=cfg.make_step(
+                    model, optimizer, loss_fn, device, cand,
+                    backward_only=True, manual_scale=cand.equiv_scale,
                 ),
                 grad_scale=cand.equiv_scale,
                 deviation_floor=cand.deviation_floor,
             )
 
         with preserved(model, optimizer):
-            warm = amp_adapter.make_batch_step(
-                model, optimizer, loss_fn, device, candidate=None
-            )
+            cfg.apply_globals(cand)
+            if cand.channels_last:
+                layout.apply_to_model(model)
+
+            warm = cfg.make_step(model, optimizer, loss_fn, device, baseline_cfg)
             for i in range(warmup_steps):
                 warm(batches[i % len(batches)])
 
             scaler = cand.make_scaler(device_type)
             res = probe_steps(
-                amp_adapter.make_step_fn(
-                    model, optimizer, loss_fn, batches, device,
-                    candidate=cand, scaler=scaler,
+                cfg.indexed(
+                    cfg.make_step(
+                        model, optimizer, loss_fn, device, cand, scaler=scaler
+                    ),
+                    batches,
                 ),
                 timing_warmup + measure_steps,
                 label=cand.name,
@@ -306,7 +352,7 @@ def tune(
         result.trials.append(trial)
         say(trial.describe())
 
-    # ---- pick the fastest accepted precision candidate ----
+    # ---- pick the fastest accepted configuration ----
     winners = [
         (t, c) for t in result.accepted
         for c in candidates if c.name == t.name
@@ -315,8 +361,10 @@ def tune(
         best_trial, best_cand = max(
             winners, key=lambda tc: tc[0].steady.speedup if tc[0].steady else 0.0
         )
-        result._autocast_dtype = best_cand.dtype()
-        result._scaler = best_cand.make_scaler(device_type)
+        result.config = best_cand
+        if best_cand.amp is not None:
+            result._autocast_dtype = best_cand.amp.dtype()
+            result._scaler = best_cand.make_scaler(device_type)
         say(f"applying {best_cand.name} "
             f"({best_trial.steady.speedup:.2f}x measured here)")
     else:

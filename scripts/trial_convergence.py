@@ -22,7 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import torch
 import torch.nn as nn
 
-from novatensor.adapters import amp as amp_adapter
+from novatensor.adapters import configs as cfg
+from novatensor.adapters import layout
+from novatensor.adapters.configs import TrainingConfig
 from novatensor.capabilities import probe
 from novatensor.measure import compare_convergence
 
@@ -90,26 +92,38 @@ def make_batches(device, seed: int) -> list:
     return out
 
 
-def run(device, seed: int, candidate, batches) -> tuple[list[float], float]:
-    """Train one configuration from one seed; return its loss curve and final."""
+def run(device, seed: int, config: TrainingConfig, batches) -> tuple[list[float], float]:
+    """Train one configuration from one seed; return its loss curve and final.
+
+    A fresh model is built per run, so there is nothing to restore afterwards --
+    but the global cuDNN flag is process-wide, so it is set and cleared here
+    rather than left behind for the next configuration to inherit.
+    """
     torch.manual_seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
 
-    model = SmallCNN().to(device)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.9)
-    loss_fn = nn.CrossEntropyLoss()
-    scaler = candidate.make_scaler(device.type) if candidate else None
-    step = amp_adapter.make_batch_step(
-        model, optimizer, loss_fn, device, candidate=candidate, scaler=scaler
-    )
+    previous_benchmark = bool(torch.backends.cudnn.benchmark)
+    try:
+        cfg.apply_globals(config)
+        model = SmallCNN().to(device)
+        if config.channels_last:
+            layout.apply_to_model(model)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.9)
+        loss_fn = nn.CrossEntropyLoss()
+        scaler = config.make_scaler(device.type)
+        step = cfg.make_step(
+            model, optimizer, loss_fn, device, config, scaler=scaler
+        )
 
-    curve: list[float] = []
-    for i in range(STEPS):
-        loss = step(batches[i % len(batches)])
-        if i % RECORD_EVERY == 0 or i == STEPS - 1:
-            curve.append(float(loss.item()))
-    return curve, curve[-1]
+        curve: list[float] = []
+        for i in range(STEPS):
+            loss = step(batches[i % len(batches)])
+            if i % RECORD_EVERY == 0 or i == STEPS - 1:
+                curve.append(float(loss.item()))
+        return curve, curve[-1]
+    finally:
+        torch.backends.cudnn.benchmark = previous_benchmark
 
 
 def main() -> int:
@@ -124,14 +138,27 @@ def main() -> int:
 
     device = torch.device("cuda")
     batches = make_batches(device, 0)
-    candidates = amp_adapter.candidates_for(caps)
+
+    # Only verify what would actually be recommended. The lattice has eleven
+    # points but most are rejected on speed, and spending seven training runs
+    # each on configurations nobody will use buys nothing. Equally, the
+    # combination that wins must be verified -- checking its components
+    # separately is not the same claim, which is the gap this closes.
+    probe_model = SmallCNN().to(device)
+    candidates = [
+        c for c in cfg.enumerate_configs(caps, probe_model)
+        if c.amp is not None and not c.cudnn_benchmark
+    ]
+    del probe_model
     print(f"  {len(SEEDS)} seeds x {STEPS} steps per configuration, "
-          f"{LABEL_NOISE:.0%} label noise\n")
+          f"{LABEL_NOISE:.0%} label noise")
+    print(f"  verifying {len(candidates)} configuration(s): "
+          f"{', '.join(c.name for c in candidates)}\n")
 
     print("  fp32 baseline")
     base_curves, base_finals = [], []
     for seed in SEEDS:
-        curve, final = run(device, seed, None, batches)
+        curve, final = run(device, seed, TrainingConfig(), batches)
         base_curves.append(curve)
         base_finals.append(final)
         print(f"    seed {seed}: {curve[0]:.4f} -> {final:.4f}")

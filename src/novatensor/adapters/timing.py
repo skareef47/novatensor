@@ -25,6 +25,21 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Sequence
 
 
+def _is_channels_last(model) -> bool:
+    """True if the model's 4D parameters are in channels_last layout.
+
+    Checked on the first 4D parameter found: converting a model converts all of
+    them together, so one is representative, and models with no 4D parameters
+    cannot be in channels_last at all.
+    """
+    import torch
+
+    for p in model.parameters():
+        if p.dim() == 4:
+            return bool(p.is_contiguous(memory_format=torch.channels_last))
+    return False
+
+
 def synchronize(device_type: str) -> None:
     """Block until queued GPU work has finished. No-op on CPU."""
     if device_type == "cuda":
@@ -65,6 +80,22 @@ class TrainingSnapshot:
     optimizer_state: dict[str, Any]
     cpu_rng_state: Any
     cuda_rng_states: list[Any] | None
+    #: Whether the model's 4D parameters were in channels_last layout.
+    #:
+    #: This is tracked separately because it cannot be recovered from the state
+    #: dict. `model.to(memory_format=...)` changes tensor *strides*, not values,
+    #: and `load_state_dict` copies values into the existing tensors while
+    #: keeping their current layout. So restoring a state dict leaves a layout
+    #: change in place -- invisible to any value-based check, and enough to make
+    #: every later trial measure a converted model while believing it is the
+    #: baseline.
+    was_channels_last: bool = False
+    #: Global cuDNN flags. These are process-wide rather than per-model, so a
+    #: trial that sets one leaks it into every later trial and into the user's
+    #: own training afterwards. Like memory format, no value-based check would
+    #: notice.
+    cudnn_benchmark: bool = False
+    cudnn_deterministic: bool = False
 
     @classmethod
     def capture(cls, model, optimizer) -> "TrainingSnapshot":
@@ -73,6 +104,9 @@ class TrainingSnapshot:
         import torch
 
         return cls(
+            was_channels_last=_is_channels_last(model),
+            cudnn_benchmark=bool(torch.backends.cudnn.benchmark),
+            cudnn_deterministic=bool(torch.backends.cudnn.deterministic),
             # deepcopy, not .state_dict(): state_dict returns references to the
             # live tensors, so without copying, "restoring" would write the
             # trial's own mutated weights back over themselves.
@@ -87,6 +121,16 @@ class TrainingSnapshot:
     def restore(self, model, optimizer) -> None:
         import torch
 
+        # Layout first: load_state_dict preserves the destination's strides, so
+        # the conversion has to happen before the values are written back.
+        if _is_channels_last(model) != self.was_channels_last:
+            model.to(
+                memory_format=torch.channels_last
+                if self.was_channels_last
+                else torch.contiguous_format
+            )
+        torch.backends.cudnn.benchmark = self.cudnn_benchmark
+        torch.backends.cudnn.deterministic = self.cudnn_deterministic
         model.load_state_dict(self.model_state)
         optimizer.load_state_dict(self.optimizer_state)
         torch.set_rng_state(self.cpu_rng_state)
