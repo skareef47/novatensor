@@ -29,8 +29,9 @@ from torch.utils.data import DataLoader, Dataset
 
 from novatensor.adapters import configs as cfg
 from novatensor.adapters import dataflow
+from novatensor.adapters import layout
 from novatensor.adapters.configs import TrainingConfig
-from novatensor.adapters.timing import probe_steps, synchronize
+from novatensor.adapters.timing import probe_blocks, synchronize
 from novatensor.capabilities import probe
 from novatensor.measure import attribute, compare, summarize
 
@@ -100,25 +101,48 @@ class SmallCNN(nn.Module):
         return self.head(self.features(x))
 
 
-def time_real_loop(model, optimizer, loss_fn, loader, device, n, warmup=WARMUP):
-    """Time complete steps: fetch, transfer, forward, backward, update."""
-    step = cfg.make_step(model, optimizer, loss_fn, device, TrainingConfig())
-    timings: list[float] = []
+def time_real_loop(model, opt, loss_fn, loader, device, config,
+              n_blocks=12, block_size=5, warmup=10):
+    """Per-step seconds through a real loader, timed in blocks.
+
+    Blocks rather than individual steps because a CUDA sync after every step
+    both spin-waits on a CPU core (competing with CPU-bound data loading) and
+    forbids the CPU from queueing the next step while the GPU runs the current
+    one. Measured on an RTX 3050, per-step timing reported 87.28 ms/step where
+    the real loop ran at 38.5 ms/step, and the distortion was larger for the
+    untuned baseline -- inflating a reported 2.08x speedup to 4.86x.
+    """
+    step = cfg.make_step(
+        model, opt, loss_fn, device, config, scaler=config.make_scaler(device.type)
+    )
     it = iter(loader)
-    for i in range(n + warmup):
-        synchronize(device.type)
-        start = time.perf_counter()
+    non_blocking = bool(getattr(loader, "pin_memory", False))
+
+    def one_step():
+        nonlocal it
         try:
             x, y = next(it)
         except StopIteration:
             it = iter(loader)
             x, y = next(it)
-        x = x.to(device, non_blocking=loader.pin_memory)
-        y = y.to(device, non_blocking=loader.pin_memory)
+        x = x.to(device, non_blocking=non_blocking)
+        y = y.to(device, non_blocking=non_blocking)
+        if config.channels_last:
+            x = layout.apply_to_input(x)
         step((x, y))
+
+    for _ in range(warmup):
+        one_step()
+    synchronize(device.type)
+
+    timings = []
+    for _ in range(n_blocks):
         synchronize(device.type)
-        if i >= warmup:
-            timings.append(time.perf_counter() - start)
+        start = time.perf_counter()
+        for _ in range(block_size):
+            one_step()
+        synchronize(device.type)
+        timings.append((time.perf_counter() - start) / block_size)
     return timings
 
 
@@ -145,16 +169,16 @@ def main() -> int:
 
     cached = next(iter(DataLoader(dataset, batch_size=BATCH)))
     cached = (cached[0].to(device), cached[1].to(device))
-    comp = probe_steps(
+    comp = probe_blocks(
         lambda i: cfg.make_step(
             model, optimizer, loss_fn, device, TrainingConfig()
         )((cached[0], cached[1])),
-        WARMUP + MEASURE_BATCHES, label="compute", device_type=device.type,
+        label="compute", device_type=device.type,
     )
-    compute_s = summarize(comp.timings_s, label="compute", warmup=WARMUP).median_s
+    compute_s = summarize(comp.timings_s, label="compute").median_s
 
     real = time_real_loop(
-        model, optimizer, loss_fn, baseline_loader, device, MEASURE_BATCHES
+        model, optimizer, loss_fn, baseline_loader, device, TrainingConfig()
     )
     combined_s = summarize(real, label="step").median_s
 
@@ -179,8 +203,8 @@ def main() -> int:
         try:
             loader = dataflow.rebuild(baseline_loader, spec)
             timings = time_real_loop(
-                model, optimizer, loss_fn, loader, device, MEASURE_BATCHES,
-                warmup=max(WARMUP, 5 if spec.num_workers else WARMUP),
+                model, optimizer, loss_fn, loader, device, TrainingConfig(),
+                warmup=14 if spec.num_workers else 10,
             )
         except Exception as exc:  # worker startup failures land here
             print(f"{spec.name:<48}{'--':>10}  {type(exc).__name__}: "

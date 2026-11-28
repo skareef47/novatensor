@@ -64,8 +64,22 @@ class TuneResult:
     capabilities: Capabilities
     trials: list[Trial] = field(default_factory=list)
     baseline_ms_per_step: float | None = None
-    #: The winning configuration, or None when nothing was accepted.
+    #: The winning compute configuration, or None when nothing was accepted.
     config: Any | None = None
+    #: The DataLoader to iterate instead of the one passed in. Always set --
+    #: the original when no loader configuration beat it, so the caller can use
+    #: `result.loader` unconditionally.
+    loader: Any | None = None
+    #: What the loader change was worth on its own.
+    loader_speedup: float = 1.0
+    loader_description: str | None = None
+    #: Step-time attribution before and after the loader change.
+    bottleneck_before: Any | None = None
+    bottleneck_after: Any | None = None
+    #: Compute speedup measured in isolation, on batches already on the device.
+    #: Reported separately from the delivered figure because the two differ
+    #: whenever the data pipeline is the constraint, and the gap is the point.
+    isolated_compute_speedup: float = 1.0
     _autocast_dtype: Any | None = None
     _scaler: Any | None = None
 
@@ -92,6 +106,16 @@ class TuneResult:
     @property
     def winning_name(self) -> str:
         return self.config.name if self.config is not None else "fp32 baseline"
+
+    @property
+    def total_speedup(self) -> float:
+        """Combined gain of the loader change and the compute change.
+
+        Both factors were measured in sequence rather than independently -- the
+        compute figure comes from timing the tuned loader -- so multiplying them
+        is reporting a chain of measurements, not composing two guesses.
+        """
+        return self.loader_speedup * self.expected_speedup
 
     @property
     def channels_last(self) -> bool:
@@ -171,14 +195,110 @@ class TuneResult:
             lines.append("  no candidates were applicable on this machine")
         for t in self.trials:
             lines.append("  " + t.describe())
+        if self.bottleneck_before is not None:
+            lines.append(f"  before: {self.bottleneck_before.describe()}")
+            lines.append(f"          {self.bottleneck_before.advice()}")
+        if self.loader_description and self.loader_speedup > 1.0:
+            lines.append(
+                f"  loader: {self.loader_description} "
+                f"({self.loader_speedup:.2f}x)"
+            )
+            if self.bottleneck_after is not None:
+                lines.append(f"  after:  {self.bottleneck_after.describe()}")
+        elif self.loader_description:
+            lines.append(
+                f"  loader: no configuration beat your current one "
+                f"({self.loader_description})"
+            )
         if self.accepted:
             lines.append(
-                f"  applying {self.winning_name}: "
-                f"{self.expected_speedup:.2f}x (measured here)"
+                f"  compute: {self.winning_name} "
+                f"({self.expected_speedup:.2f}x delivered)"
             )
+            if self.isolated_compute_speedup > self.expected_speedup * 1.15:
+                lines.append(
+                    f"           note: worth {self.isolated_compute_speedup:.2f}x "
+                    f"on compute alone, but the data pipeline caps what reaches "
+                    f"your wall clock"
+                )
         else:
-            lines.append("  nothing accepted; your configuration is unchanged")
+            lines.append("  compute: nothing accepted")
+            if self.isolated_compute_speedup > 1.05:
+                lines.append(
+                    f"           note: compute optimizations are worth "
+                    f"{self.isolated_compute_speedup:.2f}x in isolation here but "
+                    f"deliver nothing, because the step is waiting on data"
+                )
+        lines.append(f"  total: {self.total_speedup:.2f}x (measured here)")
         return "\n".join(lines)
+
+
+def _is_dataloader(obj: Any) -> bool:
+    """Whether loader configuration can be tuned for this data source.
+
+    Requires a real DataLoader: a plain iterable of batches has no dataset or
+    sampler to rebuild from, so there is nothing to configure.
+    """
+    return all(hasattr(obj, a) for a in ("dataset", "batch_size", "sampler"))
+
+
+def _time_through_loader(
+    model, optimizer, loss_fn, loader, device, config,
+    n_blocks: int = 12, block_size: int = 5, warmup: int = 8,
+) -> list[float]:
+    """Per-step seconds through the real loader, measured as blocks.
+
+    This is the only measurement that corresponds to what the user experiences,
+    and it must not synchronise per step. A CUDA sync spin-waits on a CPU core,
+    so with CPU-bound data loading the instrument competes with the workload;
+    and syncing every step forbids the CPU from queueing the next step while the
+    GPU runs the current one. Both inflate the figure, more so when loading
+    happens in-process, which is exactly the untuned baseline -- so per-step
+    timing overstated a speedup by more than a factor of two.
+
+    See `adapters.timing.probe_blocks` for the measured details.
+    """
+    import time
+
+    from novatensor.adapters import configs as cfg
+    from novatensor.adapters import layout
+    from novatensor.adapters.timing import synchronize
+
+    step = cfg.make_step(
+        model, optimizer, loss_fn, device, config,
+        scaler=config.make_scaler(device.type if hasattr(device, "type") else "cpu"),
+    )
+    device_type = device.type if hasattr(device, "type") else "cpu"
+    non_blocking = bool(getattr(loader, "pin_memory", False))
+    it = iter(loader)
+
+    def one_step() -> None:
+        nonlocal it
+        try:
+            batch = next(it)
+        except StopIteration:
+            it = iter(loader)
+            batch = next(it)
+        x, y = batch
+        x = x.to(device, non_blocking=non_blocking)
+        y = y.to(device, non_blocking=non_blocking)
+        if config.channels_last:
+            x = layout.apply_to_input(x)
+        step((x, y))
+
+    for _ in range(warmup):
+        one_step()
+    synchronize(device_type)
+
+    timings: list[float] = []
+    for _ in range(n_blocks):
+        synchronize(device_type)
+        start = time.perf_counter()
+        for _ in range(block_size):
+            one_step()
+        synchronize(device_type)
+        timings.append((time.perf_counter() - start) / block_size)
+    return timings
 
 
 def tune(
@@ -190,44 +310,57 @@ def tune(
     risk: Risk = Risk.BALANCED,
     planned_steps: int | None = None,
     warmup_steps: int = 20,
-    measure_steps: int = 30,
+    measure_steps: int = 20,
     timing_warmup: int = 5,
     equivalence_batches: int = 6,
     n_batches: int = 8,
+    tune_loader: bool = True,
     verbose: bool = True,
 ) -> TuneResult:
     """Measure which optimizations help this model on this machine, and return them.
 
-    ``data`` may be a DataLoader or any iterable of ``(inputs, targets)``
-    batches; a few are materialised and reused so every trial sees identical
-    data. ``planned_steps`` is the length of the real training run, used to
-    decide whether an optimization with a one-off setup cost can repay it.
+    Three stages, in this order:
 
-    The model, optimizer and RNG are restored after every trial, including
-    trials that raise. Nothing about the caller's state is left modified.
+    1. **Attribution.** Time the data pipeline alone, compute alone, and the real
+       loop, to establish which is the constraint and whether they overlap.
+    2. **Pipeline.** Search DataLoader configurations, since on an untuned loop
+       this is frequently the larger win and it changes no arithmetic.
+    3. **Compute.** Measure the optimization lattice *through the tuned loader*,
+       so the reported figure is what reaches the user's wall clock.
 
-    Why there is a warmup
-    ---------------------
-    ``warmup_steps`` real training steps are run before gradients are compared,
-    inside the restore block. At random initialisation gradients are dominated
-    by cancellation between large opposing terms, so numerical comparison there
-    measures rounding rather than the optimization. Since `tune` is typically
-    called before training starts, that is the normal case rather than an edge
-    case, and skipping the warmup would make the equivalence check report "could
-    not verify" for essentially every caller.
+    The order is not cosmetic. Measured on an RTX 3050, the compute lattice is
+    worth 1.95x on batches already resident on the device and about 1.16x
+    through PyTorch's default loader, because fetch and compute are serialised
+    and the GPU idles half of every step. Tuning the loader first makes the step
+    genuinely compute-bound, after which the compute work delivers 1.88x. Same
+    optimizations, same machine; the sequence decides whether the second stage
+    does anything.
+
+    ``data`` may be a DataLoader or any iterable of ``(inputs, targets)``.
+    Loader tuning needs a real DataLoader and is skipped for anything else.
+    The model, optimizer, RNG, memory format and global cuDNN flags are restored
+    after every trial, including trials that raise.
     """
     import torch
 
     from novatensor.adapters import configs as cfg
-    from novatensor.adapters import layout
+    from novatensor.adapters import dataflow, layout
     from novatensor.adapters.configs import TrainingConfig
     from novatensor.adapters.equivalence import check_equivalence
-    from novatensor.adapters.timing import fixed_batches, preserved, probe_steps
+    from novatensor.adapters.timing import (
+        fixed_batches,
+        preserved,
+        probe_blocks,
+        probe_steps,
+    )
+    from novatensor.measure import attribute
 
     caps = probe()
     result = TuneResult(capabilities=caps)
+    result.loader = data
     device = next(model.parameters()).device
     device_type = "cuda" if caps.is_cuda else "cpu"
+    plain = TrainingConfig()
 
     def say(msg: str) -> None:
         if verbose:
@@ -235,61 +368,106 @@ def tune(
 
     say(caps.summary())
 
-    batches = fixed_batches(data, n_batches)
-    batches = [
+    cached = [
         tuple(t.to(device) if hasattr(t, "to") else t for t in b)
-        if isinstance(b, (list, tuple))
-        else b
-        for b in batches
+        for b in fixed_batches(data, n_batches)
     ]
 
+    # ---------------- stage 1: where does the time go ----------------
+    with preserved(model, optimizer):
+        warm = cfg.make_step(model, optimizer, loss_fn, device, plain)
+        for i in range(warmup_steps):
+            warm(cached[i % len(cached)])
+        # Block-timed for the same reason as the loop: a per-step sync measures
+        # latency, and the comparison would be mixing latency with throughput.
+        compute_probe = probe_blocks(
+            cfg.indexed(warm, cached),
+            label="compute", device_type=device_type,
+        )
+    if compute_probe.error or not compute_probe.timings_s:
+        say(f"baseline measurement failed ({compute_probe.error}); "
+            "leaving your setup alone")
+        return result
+    compute_s = summarize(compute_probe.timings_s, label="compute").median_s
+
+    can_tune_loader = tune_loader and _is_dataloader(data)
+    if can_tune_loader:
+        with preserved(model, optimizer):
+            default_t = _time_through_loader(
+                model, optimizer, loss_fn, data, device, plain
+            )
+        default_s = summarize(default_t, label="default").median_s
+        data_s = summarize(
+            dataflow.time_fetches(data, measure_steps), label="fetch"
+        ).median_s
+        current_spec = dataflow.describe(data)
+        result.bottleneck_before = attribute(
+            data_s, compute_s, default_s, num_workers=current_spec.num_workers
+        )
+        result.baseline_ms_per_step = default_s * 1000
+        say(result.bottleneck_before.describe())
+        say(result.bottleneck_before.advice())
+    else:
+        default_t = list(compute_probe.timings_s)
+        default_s = compute_s
+        result.baseline_ms_per_step = compute_s * 1000
+        say(f"baseline {compute_s * 1000:.2f} ms/step "
+            "(no DataLoader to tune, so compute only)")
+
+    # ---------------- stage 2: the data pipeline ----------------
+    best_loader, best_t, best_spec = data, default_t, None
+    if can_tune_loader:
+        for spec in dataflow.candidate_specs(caps, current_spec):
+            try:
+                candidate_loader = dataflow.rebuild(data, spec)
+                with preserved(model, optimizer):
+                    t = _time_through_loader(
+                        model, optimizer, loss_fn, candidate_loader, device, plain,
+                        warmup=12 if spec.num_workers else 8,
+                    )
+            except Exception as exc:
+                say(f"loader {spec.name}: failed ({type(exc).__name__}); "
+                    "on Windows this usually means the caller needs an "
+                    "`if __name__ == \"__main__\":` guard")
+                continue
+            r = compare(default_t, t, baseline_label="default",
+                        candidate_label=spec.name)
+            if r.is_improvement and r.speedup > result.loader_speedup:
+                best_loader, best_t, best_spec = candidate_loader, t, spec
+                result.loader_speedup = r.speedup
+
+        if best_spec is not None:
+            result.loader = best_loader
+            result.loader_description = best_spec.name
+            tuned_s = summarize(best_t, label="tuned").median_s
+            result.bottleneck_after = attribute(
+                data_s, compute_s, tuned_s, num_workers=best_spec.num_workers
+            )
+            say(f"loader: {best_spec.name} ({result.loader_speedup:.2f}x)")
+            say(result.bottleneck_after.describe())
+        else:
+            result.loader_description = current_spec.name
+            say("loader: no configuration beat your current one")
+
+    # ---------------- stage 3: compute, through the tuned loader ----------------
     candidates = cfg.enumerate_configs(caps, model)
     if not candidates:
-        say("no applicable optimizations on this hardware; nothing to change")
+        say("no compute optimizations apply on this hardware")
         return result
-    say(f"measuring {len(candidates)} configurations")
+    say(f"measuring {len(candidates)} compute configurations")
 
-    # ---- baseline, from a warmed-up state so it matches the candidates ----
-    baseline_cfg = TrainingConfig()
-    with preserved(model, optimizer):
-        warm = cfg.make_step(model, optimizer, loss_fn, device, baseline_cfg)
-        for i in range(warmup_steps):
-            warm(batches[i % len(batches)])
-
-        base = probe_steps(
-            cfg.indexed(warm, batches),
-            timing_warmup + measure_steps,
-            label="fp32",
-            device_type=device_type,
-        )
-
-    if base.error or not base.timings_s:
-        say(f"baseline measurement failed ({base.error}); leaving your setup alone")
-        return result
-
-    base_summary = summarize(base.timings_s, label="fp32", warmup=timing_warmup)
-    result.baseline_ms_per_step = base_summary.median_s * 1000
-    say(f"baseline {result.baseline_ms_per_step:.2f} ms/step "
-        f"(noise {base_summary.relative_dispersion:.1%})")
-
-    # ---- candidates ----
     for cand in candidates:
         with preserved(model, optimizer):
             cfg.apply_globals(cand)
             if cand.channels_last:
                 layout.apply_to_model(model)
-
-            warm = cfg.make_step(model, optimizer, loss_fn, device, cand)
+            warm = cfg.make_step(model, optimizer, loss_fn, device, plain)
             for i in range(warmup_steps):
-                warm(batches[i % len(batches)])
-
+                warm(cached[i % len(cached)])
             eq = check_equivalence(
-                model,
-                optimizer,
-                batches[:equivalence_batches],
+                model, optimizer, cached[:equivalence_batches],
                 reference_step=cfg.make_step(
-                    model, optimizer, loss_fn, device, baseline_cfg,
-                    backward_only=True,
+                    model, optimizer, loss_fn, device, plain, backward_only=True
                 ),
                 candidate_step=cfg.make_step(
                     model, optimizer, loss_fn, device, cand,
@@ -303,59 +481,77 @@ def tune(
             cfg.apply_globals(cand)
             if cand.channels_last:
                 layout.apply_to_model(model)
+            if can_tune_loader:
+                t = _time_through_loader(
+                    model, optimizer, loss_fn, best_loader, device, cand
+                )
+                res_error, res_oom, peak = None, False, 0
+            else:
+                probe_res = probe_blocks(
+                    cfg.indexed(
+                        cfg.make_step(
+                            model, optimizer, loss_fn, device, cand,
+                            scaler=cand.make_scaler(device_type),
+                        ),
+                        cached,
+                    ),
+                    label=cand.name, device_type=device_type,
+                )
+                t = list(probe_res.timings_s)
+                res_error, res_oom, peak = (
+                    probe_res.error, probe_res.out_of_memory,
+                    probe_res.peak_vram_bytes,
+                )
 
-            warm = cfg.make_step(model, optimizer, loss_fn, device, baseline_cfg)
-            for i in range(warmup_steps):
-                warm(batches[i % len(batches)])
-
-            scaler = cand.make_scaler(device_type)
-            res = probe_steps(
+            # Compute in isolation as well, so the report can distinguish "this
+            # does not help" from "this helps but the pipeline caps it".
+            isolated = probe_blocks(
                 cfg.indexed(
                     cfg.make_step(
-                        model, optimizer, loss_fn, device, cand, scaler=scaler
+                        model, optimizer, loss_fn, device, cand,
+                        scaler=cand.make_scaler(device_type),
                     ),
-                    batches,
+                    cached,
                 ),
-                timing_warmup + measure_steps,
-                label=cand.name,
-                device_type=device_type,
+                label=f"{cand.name} (isolated)", device_type=device_type,
             )
 
-        if res.out_of_memory:
+        if res_oom:
             result.trials.append(Trial(
                 name=cand.name,
                 decision=Decision(False, "rejected: ran out of GPU memory"),
-                note=f"after {res.steps_completed} steps",
             ))
             say(result.trials[-1].describe())
             continue
-        if res.error or not res.timings_s:
+        if res_error or not t:
             result.trials.append(Trial(
                 name=cand.name,
-                decision=Decision(False, f"rejected: failed to run ({res.error})"),
+                decision=Decision(False, f"rejected: failed to run ({res_error})"),
             ))
             say(result.trials[-1].describe())
             continue
 
-        steady = compare(
-            base.timings_s, res.timings_s,
-            baseline_label="fp32", candidate_label=cand.name,
-            warmup=timing_warmup,
-        )
-        wall = compare_wall_clock(base.timings_s, res.timings_s, warmup=timing_warmup)
+        steady = compare(best_t, t, baseline_label="tuned",
+                         candidate_label=cand.name, warmup=0)
+        wall = compare_wall_clock(best_t, t)
         decision = should_accept(steady, wall, eq, risk, planned_steps=planned_steps)
-
-        trial = Trial(
-            name=cand.name, decision=decision, steady=steady, wall=wall,
-            equivalence=eq, peak_vram_bytes=res.peak_vram_bytes,
-        )
+        trial = Trial(name=cand.name, decision=decision, steady=steady,
+                      wall=wall, equivalence=eq, peak_vram_bytes=peak)
         result.trials.append(trial)
         say(trial.describe())
 
-    # ---- pick the fastest accepted configuration ----
+        if not isolated.error and isolated.timings_s:
+            iso = compare(
+                compute_probe.timings_s, isolated.timings_s,
+                baseline_label="fp32 compute", candidate_label=cand.name,
+            )
+            if iso.is_improvement:
+                result.isolated_compute_speedup = max(
+                    result.isolated_compute_speedup, iso.speedup
+                )
+
     winners = [
-        (t, c) for t in result.accepted
-        for c in candidates if c.name == t.name
+        (t, c) for t in result.accepted for c in candidates if c.name == t.name
     ]
     if winners:
         best_trial, best_cand = max(
@@ -365,9 +561,10 @@ def tune(
         if best_cand.amp is not None:
             result._autocast_dtype = best_cand.amp.dtype()
             result._scaler = best_cand.make_scaler(device_type)
-        say(f"applying {best_cand.name} "
-            f"({best_trial.steady.speedup:.2f}x measured here)")
+        say(f"compute: {best_cand.name} "
+            f"({best_trial.steady.speedup:.2f}x on the tuned loader)")
     else:
-        say("nothing accepted; your configuration is unchanged")
+        say("compute: nothing accepted")
 
+    say(f"total {result.total_speedup:.2f}x vs your original configuration")
     return result

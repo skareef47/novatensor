@@ -261,3 +261,86 @@ def to_device(batch: Any, device: Any, non_blocking: bool = False) -> Any:
     if isinstance(batch, dict):
         return {k: to_device(v, device, non_blocking) for k, v in batch.items()}
     return batch
+
+
+def probe_blocks(
+    step_fn: Callable[[int], Any],
+    *,
+    n_blocks: int = 12,
+    block_size: int = 5,
+    warmup: int = 8,
+    label: str,
+    device_type: str = "cuda",
+) -> ProbeResult:
+    """Time blocks of steps, synchronising only at block boundaries.
+
+    Prefer this to :func:`probe_steps` for anything that involves the real
+    training loop. It measures **throughput**, where ``probe_steps`` measures
+    per-step **latency**, and the two differ for two reasons that both inflate
+    the latency figure:
+
+    1. ``torch.cuda.synchronize()`` spin-waits, occupying a CPU core. When data
+       loading is CPU-bound -- image decoding, augmentation -- the instrument
+       competes with the workload for cores. Measured on an RTX 3050, per-step
+       synchronisation inflated a 30 ms fetch to 53.81 ms.
+    2. Synchronising every step forbids pipelining. Normally the CPU queues step
+       n+1 while the GPU executes step n; a sync after every step serialises
+       them, so each step pays its full cost with no overlap.
+
+    Together these made a baseline measure 87.28 ms/step where the real loop ran
+    at 38.5 ms/step -- and because the distortion is larger when data loading
+    happens in-process, it fell mostly on the untuned baseline and inflated a
+    reported speedup from 2.08x to 4.86x.
+
+    Returns one timing per block, already divided by ``block_size``, so the
+    result is per-step seconds and can be fed to the same comparison machinery.
+    Several blocks rather than one long run keeps the result robust: the median
+    across blocks discards a block that caught a scheduler stall.
+    """
+    import torch
+
+    timings: list[float] = []
+    step = 0
+
+    with released_memory(device_type):
+        if device_type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        try:
+            for _ in range(warmup):
+                step_fn(step)
+                step += 1
+            synchronize(device_type)
+
+            for _ in range(n_blocks):
+                synchronize(device_type)
+                start = time.perf_counter()
+                for _ in range(block_size):
+                    step_fn(step)
+                    step += 1
+                synchronize(device_type)
+                timings.append((time.perf_counter() - start) / block_size)
+        except torch.cuda.OutOfMemoryError as exc:
+            return ProbeResult(
+                label=label, timings_s=tuple(timings),
+                peak_vram_bytes=(
+                    torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
+                ),
+                steps_completed=step, out_of_memory=True,
+                error=str(exc).splitlines()[0] if str(exc) else "CUDA out of memory",
+            )
+        except Exception as exc:
+            return ProbeResult(
+                label=label, timings_s=tuple(timings),
+                peak_vram_bytes=(
+                    torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
+                ),
+                steps_completed=step,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+        peak = torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
+
+    return ProbeResult(
+        label=label, timings_s=tuple(timings), peak_vram_bytes=peak,
+        steps_completed=step,
+    )

@@ -31,7 +31,11 @@ from novatensor.adapters import configs as cfg
 from novatensor.adapters import dataflow, layout
 from novatensor.adapters.configs import TrainingConfig
 from novatensor.adapters.equivalence import check_equivalence
-from novatensor.adapters.timing import preserved, probe_steps, synchronize
+from novatensor.adapters.timing import (
+    preserved,
+    probe_blocks,
+    synchronize,
+)
 from novatensor.capabilities import probe
 from novatensor.measure import attribute, compare, summarize
 from novatensor.policy import Risk, should_accept
@@ -90,28 +94,48 @@ class SmallCNN(nn.Module):
         return self.head(self.features(x))
 
 
-def time_loop(model, opt, loss_fn, loader, device, config, n, warmup):
-    """Time complete steps through a real loader under a given config."""
+def time_loop(model, opt, loss_fn, loader, device, config,
+              n_blocks=12, block_size=5, warmup=10):
+    """Per-step seconds through a real loader, timed in blocks.
+
+    Blocks rather than individual steps because a CUDA sync after every step
+    both spin-waits on a CPU core (competing with CPU-bound data loading) and
+    forbids the CPU from queueing the next step while the GPU runs the current
+    one. Measured on an RTX 3050, per-step timing reported 87.28 ms/step where
+    the real loop ran at 38.5 ms/step, and the distortion was larger for the
+    untuned baseline -- inflating a reported 2.08x speedup to 4.86x.
+    """
     step = cfg.make_step(
         model, opt, loss_fn, device, config, scaler=config.make_scaler(device.type)
     )
-    timings, it = [], iter(loader)
-    for i in range(n + warmup):
-        synchronize(device.type)
-        start = time.perf_counter()
+    it = iter(loader)
+    non_blocking = bool(getattr(loader, "pin_memory", False))
+
+    def one_step():
+        nonlocal it
         try:
             x, y = next(it)
         except StopIteration:
             it = iter(loader)
             x, y = next(it)
-        x = x.to(device, non_blocking=loader.pin_memory)
-        y = y.to(device, non_blocking=loader.pin_memory)
+        x = x.to(device, non_blocking=non_blocking)
+        y = y.to(device, non_blocking=non_blocking)
         if config.channels_last:
             x = layout.apply_to_input(x)
         step((x, y))
+
+    for _ in range(warmup):
+        one_step()
+    synchronize(device.type)
+
+    timings = []
+    for _ in range(n_blocks):
         synchronize(device.type)
-        if i >= warmup:
-            timings.append(time.perf_counter() - start)
+        start = time.perf_counter()
+        for _ in range(block_size):
+            one_step()
+        synchronize(device.type)
+        timings.append((time.perf_counter() - start) / block_size)
     return timings
 
 
@@ -135,13 +159,12 @@ def main() -> int:
     data_s = summarize(fetch, label="fetch").median_s
     cached = next(iter(DataLoader(dataset, batch_size=BATCH)))
     cached = (cached[0].to(device), cached[1].to(device))
-    comp = probe_steps(
+    comp = probe_blocks(
         lambda i: cfg.make_step(model, opt, loss_fn, device, plain)(cached),
-        WARMUP + MEASURE, label="compute", device_type=device.type,
+        label="compute", device_type=device.type,
     )
-    compute_s = summarize(comp.timings_s, label="compute", warmup=WARMUP).median_s
-    default = time_loop(model, opt, loss_fn, base_loader, device, plain,
-                        MEASURE, WARMUP)
+    compute_s = summarize(comp.timings_s, label="compute").median_s
+    default = time_loop(model, opt, loss_fn, base_loader, device, plain)
     default_s = summarize(default, label="default").median_s
 
     print("\n" + "=" * 76)
@@ -161,8 +184,8 @@ def main() -> int:
     for spec in dataflow.candidate_specs(caps, dataflow.describe(base_loader)):
         try:
             loader = dataflow.rebuild(base_loader, spec)
-            t = time_loop(model, opt, loss_fn, loader, device, plain, MEASURE,
-                          max(WARMUP, 5 if spec.num_workers else WARMUP))
+            t = time_loop(model, opt, loss_fn, loader, device, plain,
+                          warmup=14 if spec.num_workers else 10)
         except Exception as exc:
             print(f"  {spec.name:<52}{'--':>9}     {type(exc).__name__}")
             continue
@@ -196,8 +219,7 @@ def main() -> int:
             cfg.apply_globals(config)
             if config.channels_last:
                 layout.apply_to_model(model)
-            t = time_loop(model, opt, loss_fn, best_loader, device, config,
-                          MEASURE, WARMUP)
+            t = time_loop(model, opt, loss_fn, best_loader, device, config)
             eq = check_equivalence(
                 model, opt, [cached] * EQUIV_BATCHES,
                 reference_step=cfg.make_step(
@@ -235,16 +257,14 @@ def main() -> int:
             layout.apply_to_input(cached[0]) if winner.channels_last else cached[0],
             cached[1],
         )
-        comp2 = probe_steps(
+        comp2 = probe_blocks(
             lambda i: cfg.make_step(
                 model, opt, loss_fn, device, winner,
                 scaler=winner.make_scaler(device.type),
             )(cached_w),
-            WARMUP + MEASURE, label="compute-final", device_type=device.type,
+            label="compute-final", device_type=device.type,
         )
-    final_compute_s = summarize(
-        comp2.timings_s, label="compute-final", warmup=WARMUP
-    ).median_s
+    final_compute_s = summarize(comp2.timings_s, label="compute-final").median_s
     print("\n" + "=" * 76)
     print("FULL STACK vs PYTORCH DEFAULTS")
     print("=" * 76)

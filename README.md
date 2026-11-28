@@ -26,16 +26,16 @@ NovaTensor is:
 
 | Your current loop | Gain, as measured on an RTX 3050 |
 | --- | --- |
-| PyTorch defaults: `num_workers=0`, fp32 | **3.4x** |
-| Loader tuned, fp32 | 1.9x |
-| AMP already on, `num_workers=0` | 1.8x |
+| PyTorch defaults: `num_workers=0`, fp32 | **~2x** end to end |
+| Loader tuned, fp32 | ~1.9x |
+| AMP already on, default loader | ~1.15x |
 | AMP + `channels_last` + tuned loader | ~1.0x (nothing left to find) |
 
-The first row is the common case and the largest number, which is the whole
-point: it measures how far the defaults are from the machine's capability, not
-anything NovaTensor invented. The last row is the honest floor -- if you already
-know what `persistent_workers` and `channels_last` do, there is nothing here for
-you but the diagnostic.
+Most of that comes from mixed precision and `channels_last`, not from loader
+configuration -- see the note on synchronisation below for why an earlier
+version of this table claimed otherwise. The last row is the honest floor: if
+you already know what `persistent_workers` and `channels_last` do, there is
+nothing here for you but the diagnostic.
 
 If you already know what `channels_last` and `prefetch_factor` do, NovaTensor is
 a diagnostic tool for you, not a speedup. It will tell you so rather than
@@ -49,47 +49,59 @@ pretending otherwise would be the fastest way to waste a year.
 ## Measured results: the full stack
 
 **RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch 2.4.1+cu124), small conv
-net, batch 128 at 32x32, synthetic dataset with realistic per-sample CPU cost
-(decode plus augmentation), measured through a real DataLoader.
+net, batch 128 at 32x32, synthetic dataset with realistic per-sample CPU cost,
+measured through a real DataLoader. Timing is block-based: synchronisation only
+at block boundaries, never per step (see below for why that matters).
 
 | stage | ms/step | gain |
 | --- | --- | --- |
-| PyTorch defaults (`num_workers=0`, fp32) | 62.32 | -- |
-| + `workers=2, pin_memory, persistent_workers` | 34.28 | 1.818x |
-| + bf16 autocast + channels_last | **18.23** | 1.880x on top |
-| **total** | | **3.418x** |
+| PyTorch defaults (`num_workers=0`, fp32) | 39.57 | -- |
+| + `workers=2, pin_memory, persistent_workers` | 34.36 | 1.15x |
+| + bf16 autocast + channels_last | 17.7 | 1.94x on top |
+| **predicted total** | | **2.23x** |
+| **measured end to end**, two full epochs | | **1.95x** |
 
-At that point the step is at its compute floor: 18.23 ms of step against 17.59 ms
-of compute, with batches arriving every 14.86 ms across two workers and
-therefore fully hidden. The ceiling for this dataset and batch size is about
-4.2x, reached only if compute were free.
+The 13% gap between prediction and end-to-end comes from worker startup paid
+once across two epochs, iterators re-created at the epoch boundary, and the
+residual cost of block synchronisation that a real loop does not pay.
 
-### The order of the work decides whether it helps
+### Synchronising every step measures the wrong thing
 
-Measured on GPU-resident batches, the compute optimizations are worth 1.95x.
-Measured through a real DataLoader with PyTorch's default `num_workers=0`,
-fetching and computing are serialised and the same optimizations deliver
-roughly 1.16x -- the GPU idles for half of every step regardless of how fast it
-computes.
+This was the most expensive mistake in the project, and it invalidated every
+speed figure taken before it was found.
 
-Tune the loader first and fetching hides behind compute, the step becomes
-genuinely compute-bound, and mixed precision then delivers close to its measured
-value. Same two optimizations, same machine; the sequence decides whether the
-second one does anything.
+Timing a step as `synchronize(); t0; step(); synchronize(); t1` measures per-step
+**latency**. Training throughput is a different quantity, and the gap between
+them is large for two reasons:
 
-Three DataLoader keyword arguments were worth more than the entire compute
-effort (1.818x against 1.880x), needed no numerical verification because they
-change no arithmetic, and cost nothing to apply.
+* `torch.cuda.synchronize()` spin-waits, occupying a CPU core. When data loading
+  is CPU-bound -- decoding, augmentation -- the instrument competes with the
+  workload for cores. A 28.66 ms fetch measured 53.81 ms under per-step timing.
+* More importantly, CUDA execution is **asynchronous**. Without a sync, the CPU
+  fetches batch n+1 while the GPU is still executing batch n, so PyTorch
+  pipelines data loading against compute for free. Synchronising every step
+  forbids that.
 
-### Latency is not throughput
+The consequence was a baseline measured at 87.28 ms/step where the real loop ran
+at 38.5 ms/step, and a reported speedup of 4.86x against a true 2.08x. Because
+the distortion is worse when loading happens in-process, it fell mainly on the
+untuned baseline and inflated the ratio.
 
-An earlier version of the bottleneck analysis treated per-batch fetch latency as
-a hard floor and reported that compute work was capped at 1.16x. That was wrong:
-with W workers fetching in parallel the sustainable rate is latency/W, so two
-workers turn a 29.73 ms fetch into a batch every 14.86 ms. The true cap was
-2.31x. Conflating the two understated the available win by half.
+It also produced a wrong conclusion that survived for some time: that DataLoader
+configuration was worth more than the entire compute effort. Under correct
+timing, `num_workers=0` already achieves **78% overlap** through the CUDA queue
+alone, so worker tuning is worth 1.15x rather than 1.82x, and mixed precision
+plus `channels_last` is the dominant win at 1.94x.
 
-## Measured results: compute in isolation
+Notably, this is the one bug the project's own discipline did not catch. Every
+other error was found by a printed diagnostic contradicting itself; this one was
+internally consistent -- data 53.81 + compute 33.16 was very close to the
+measured step of 87.28, because all three figures were perturbed by the same
+mechanism. Only comparing the prediction against an independent end-to-end
+training run exposed it. Self-consistency checks catch errors in a measurement;
+only an independent measurement catches an error in the instrument.
+
+## Measured results: compute in isolation## Measured results: compute in isolation
 
 **RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch 2.4.1+cu124), small conv
 net, batch 128 at 32x32, 30 timed steps after warmup. Baseline fp32: 33.4-34.3

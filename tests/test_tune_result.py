@@ -114,9 +114,10 @@ def test_rejecting_everything_still_reports_clearly():
     r = TuneResult(capabilities=caps(), baseline_ms_per_step=33.79)
     r.trials = [trial("bf16", False, reason="rejected: too noisy")]
     text = r.report()
-    assert "unchanged" in text
+    assert "nothing accepted" in text
     assert "SKIP" in text
     assert "33.79 ms/step" in text
+    assert "total: 1.00x" in text
 
 
 def test_cpu_machine_with_no_candidates_reports_honestly():
@@ -228,3 +229,68 @@ def test_report_names_the_winning_combination():
     text = r.report()
     assert "bf16 autocast + channels_last" in text
     assert "1.95x" in text
+
+
+# --- the pipeline stage, and the gap it exposes ---------------------------
+
+def test_total_speedup_chains_loader_and_compute():
+    """Both factors were measured in sequence, so multiplying them is a chain
+    of measurements rather than a composition of two independent guesses."""
+    r = TuneResult(capabilities=caps())
+    r.loader_speedup = 1.818
+    r.trials = [trial("bf16 autocast + channels_last", True, 1.880)]
+    assert r.total_speedup == pytest.approx(3.418, abs=0.01)
+
+
+def test_report_distinguishes_delivered_from_isolated_compute_gain():
+    """The finding this exists to surface.
+
+    Compute optimizations measured 1.95x on device-resident batches and about
+    1.16x through PyTorch's default loader. Reporting only the first would
+    promise a speedup the user cannot reproduce; reporting only the second would
+    hide that the optimization works and the pipeline is the constraint.
+    """
+    r = TuneResult(capabilities=caps(), baseline_ms_per_step=62.32)
+    r.isolated_compute_speedup = 1.95
+    r.trials = [trial("bf16 autocast", True, 1.16)]
+    text = r.report()
+    assert "1.16x delivered" in text
+    assert "1.95x" in text
+    assert "caps what reaches" in text
+
+
+def test_report_flags_compute_work_that_delivers_nothing():
+    """Data-bound: the optimization is real and its benefit is entirely eaten."""
+    r = TuneResult(capabilities=caps())
+    r.isolated_compute_speedup = 1.95
+    r.trials = [trial("bf16 autocast", False, 1.01)]
+    text = r.report()
+    assert "deliver nothing" in text
+    assert "waiting on data" in text
+
+
+def test_loader_result_is_always_usable():
+    """`result.loader` is set even when nothing beat the original, so callers
+    can iterate it unconditionally rather than branching."""
+    original = object()
+    r = TuneResult(capabilities=caps())
+    r.loader = original
+    assert r.loader is original
+    assert r.loader_speedup == 1.0
+
+
+def test_report_includes_the_bottleneck_before_and_after():
+    from novatensor.measure import attribute
+
+    r = TuneResult(capabilities=caps(), baseline_ms_per_step=62.32)
+    r.bottleneck_before = attribute(0.02973, 0.03348, 0.06232, num_workers=0)
+    r.bottleneck_after = attribute(0.02973, 0.03348, 0.03428, num_workers=2)
+    r.loader_speedup = 1.818
+    r.loader_description = "workers=2, pin_memory, persistent"
+    r.trials = [trial("bf16 autocast + channels_last", True, 1.880)]
+    text = r.report()
+    assert "before:" in text
+    assert "after:" in text
+    assert "barely overlapping" in text        # the before-advice
+    assert "workers=2" in text
+    assert "total: 3.42x" in text
