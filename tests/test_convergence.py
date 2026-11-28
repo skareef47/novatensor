@@ -61,9 +61,10 @@ def test_identical_baselines_do_not_divide_by_zero():
 
 
 def test_tolerance_is_configurable():
+    """Tolerance is in pooled standard errors; 2.0 is roughly a 95% criterion."""
     base, cand = [1.00, 1.02, 1.04], [1.08, 1.09, 1.10]
     assert compare_convergence(base, cand).verdict is ConvergenceVerdict.DEGRADED
-    loose = compare_convergence(base, cand, tolerance_in_spreads=3.0)
+    loose = compare_convergence(base, cand, tolerance_in_sems=8.0)
     assert loose.verdict is ConvergenceVerdict.INDISTINGUISHABLE
 
 
@@ -119,11 +120,12 @@ def test_curve_divergence_ignores_the_vanishing_tail():
 
     bounded = compare_convergence(
         [0.5, 0.52, 0.54], [0.5, 0.53, 0.55],
-        baseline_curves=base, candidate_curves=cand,
+        baseline_curves=base, candidate_curves=cand, tolerance_in_sems=99.0,
     )
     unbounded = compare_convergence(
         [0.5, 0.52, 0.54], [0.5, 0.53, 0.55],
         baseline_curves=base, candidate_curves=cand, curve_floor_fraction=0.0,
+        tolerance_in_sems=99.0,
     )
     assert bounded.max_curve_divergence < 0.25
     assert unbounded.max_curve_divergence > 1.5
@@ -164,20 +166,65 @@ def test_a_non_trivial_loss_floor_restores_the_endpoint_test():
 
 
 def test_comparison_reports_its_own_sensitivity():
-    """A pass must carry the size of the effect it could have detected.
-
-    Measured for real: baseline seeds of 0.4773, 0.4530 and 0.7749 gave a
-    spread of 0.3219, so the test could only rule out regressions larger than
-    that. fp16's actual effect was 0.0077 -- forty times smaller than the
-    detection threshold. Reporting that as "convergence preserved" without the
-    sensitivity would be an overclaim.
-    """
+    """A pass must carry the size of the effect it could have detected."""
     r = compare_convergence([0.4773, 0.4530, 0.7749], [0.5564, 0.5456, 0.6263])
     assert r.verdict is ConvergenceVerdict.INDISTINGUISHABLE
-    assert r.min_detectable_effect == pytest.approx(0.3219, abs=1e-4)
     assert abs(r.precision_effect) < r.min_detectable_effect
+    assert r.min_detectable_effect == pytest.approx(2 * r.pooled_sem, rel=1e-6)
     assert "could only detect" in r.sensitivity_note
     assert "3 seeds" in r.sensitivity_note
+
+
+def test_threshold_uses_standard_error_not_range():
+    """The statistical error this design exists to avoid.
+
+    A range can only grow as observations are added, so a range-based threshold
+    loosens with more data. Measured for real: going from 3 seeds to 7 made the
+    range-based sensitivity worse (0.3219 -> 0.3653), which made the advice "add
+    seeds to tighten this" exactly backwards. The standard error of the mean
+    falls as 1/sqrt(n), so it is the correct yardstick for comparing means.
+
+    On the same seven-seed data, the correct threshold is roughly a third of
+    what the range gave.
+    """
+    base = [0.5765, 0.4826, 0.3646, 0.4457, 0.7300, 0.5818, 0.5797]
+    cand = [0.5564, 0.5456, 0.6263, 0.8160, 0.5537, 0.5900, 0.7608]
+    r = compare_convergence(base, cand)
+
+    # the descriptive range is still reported, and is much larger
+    assert r.seed_spread == pytest.approx(0.3654, abs=1e-3)
+    assert r.min_detectable_effect < r.seed_spread / 2
+    # and the verdict is driven by standard errors
+    assert r.effect_in_sems == pytest.approx(1.62, abs=0.05)
+    assert r.verdict is ConvergenceVerdict.INDISTINGUISHABLE
+    # a pass at 1.6 SE is marginal, and must be described as such
+    assert "marginally" in r.sensitivity_note
+
+
+def test_a_comfortable_pass_is_distinguished_from_a_marginal_one():
+    base = [0.5765, 0.4826, 0.3646, 0.4457, 0.7300, 0.5818, 0.5797]
+    bf16 = [0.5149, 0.4421, 0.4994, 0.5878, 0.5422, 0.5769, 0.5174]
+    r = compare_convergence(base, bf16)
+    assert abs(r.effect_in_sems) < 1.0
+    assert "comfortably" in r.sensitivity_note
+
+
+def test_curve_divergence_uses_median_across_seeds_not_maximum():
+    """A maximum over seeds grows with seed count, like a range does.
+
+    Measured for real: the same healthy configuration reported 36% divergence
+    at 3 seeds and 87% at 7, purely because the statistic was a maximum. The
+    median is stable as seeds are added.
+    """
+    good = [[2.4, 1.5, 0.8]]
+    outlier = [[2.4, 2.1, 0.8]]
+    base = [[2.4, 1.5, 0.8]] * 7
+    cand = good * 6 + outlier
+
+    r = compare_convergence([0.5] * 7, [0.5] * 7,
+                            baseline_curves=base, candidate_curves=cand)
+    # one discrepant seed out of seven must not dominate the reported figure
+    assert r.max_curve_divergence == pytest.approx(0.0, abs=1e-9)
 
 
 def test_tighter_baselines_give_better_sensitivity():

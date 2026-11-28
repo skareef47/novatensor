@@ -135,8 +135,11 @@ def main() -> int:
         base_curves.append(curve)
         base_finals.append(final)
         print(f"    seed {seed}: {curve[0]:.4f} -> {final:.4f}")
+    import numpy as np
     spread = max(base_finals) - min(base_finals)
-    print(f"    seed spread: {spread:.4f}")
+    sem = float(np.std(base_finals, ddof=1) / np.sqrt(len(base_finals)))
+    print(f"    run-to-run spread: {spread:.4f} (descriptive)")
+    print(f"    standard error of the mean: {sem:.4f} (the decision threshold)")
     if min(base_finals) < 1e-3:
         print("    warning: baseline converged to near-zero loss; the endpoint")
         print("    comparison cannot discriminate and only the rate will count")

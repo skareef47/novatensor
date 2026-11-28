@@ -10,11 +10,20 @@ The yardstick
 -------------
 The useful question is not "did the candidate reach the same final loss?" -- two
 baseline runs with different seeds do not reach the same final loss either. It
-is **whether changing precision mattered less than changing the seed**. If the
-precision effect is smaller than the spread the baseline already shows across
-seeds, then precision is not what limits this model, and that is a claim the
-data can support. A single run per configuration cannot distinguish a precision
-effect from ordinary run-to-run variation however carefully it is timed.
+is whether the precision effect is distinguishable from run-to-run variation.
+
+The yardstick is the **standard error of the mean**, not the spread of
+individual runs. This distinction was learned by getting it wrong: an earlier
+version used peak-to-peak spread, and going from three seeds to seven made the
+reported sensitivity *worse* (0.3219 to 0.3653). A range can only grow as
+observations are added, because more draws mean more chance of an extreme value,
+so a range-based threshold loosens with more data and the advice "add seeds to
+tighten this" was exactly backwards.
+
+Since the quantities being compared are means, the uncertainty that matters is
+the uncertainty in those means, which falls as 1/sqrt(n). On the same seven-seed
+data the pooled standard error is 0.061, giving a minimum detectable effect of
+0.12 rather than 0.37 -- and it improves with every seed added.
 
 This module is free of any PyTorch dependency: it consumes loss numbers.
 """
@@ -48,15 +57,23 @@ class ConvergenceComparison:
     candidate_finals: tuple[float, ...]
     baseline_mean: float
     candidate_mean: float
-    #: Spread of baseline final losses across seeds: the natural unit of
-    #: "difference that does not mean anything".
+    #: Peak-to-peak spread of baseline final losses. Descriptive only: it
+    #: reports how variable individual runs are, and must not be used as a
+    #: decision threshold, since it grows with the number of seeds.
     seed_spread: float
     #: Difference in mean final loss. Positive means the candidate ended worse.
     precision_effect: float
-    #: precision_effect measured in units of seed_spread. Below 1.0 means the
-    #: optimization mattered less than the seed.
+    #: Retained for continuity: precision_effect in units of seed_spread.
+    #: Descriptive; see pooled_sem for the quantity decisions are made on.
     effect_over_spread: float
     verdict: ConvergenceVerdict
+    #: Standard error of the difference in means, combining both configurations.
+    #: This is the actual decision threshold, and it shrinks as 1/sqrt(n) --
+    #: unlike seed_spread above, which grows with the number of seeds.
+    pooled_sem: float = 0.0
+    #: precision_effect expressed in pooled standard errors. Below about 2 the
+    #: effect is not distinguishable from run-to-run variation.
+    effect_in_sems: float = 0.0
     #: Largest relative gap between the two loss curves, measured only while the
     #: baseline loss is still meaningfully above its floor. Late in training the
     #: loss approaches zero and any relative comparison there is division by
@@ -85,10 +102,17 @@ class ConvergenceComparison:
     @property
     def sensitivity_note(self) -> str:
         """How to read a pass, stated so it cannot be rounded up to 'no effect'."""
+        margin = (
+            "comfortably" if abs(self.effect_in_sems) < 1.0
+            else "marginally" if abs(self.effect_in_sems) < 2.0
+            else "not"
+        )
         return (
             f"could only detect a regression larger than "
             f"{self.min_detectable_effect:.4f} in final loss "
-            f"({len(self.baseline_finals)} seeds); add seeds to tighten this"
+            f"({len(self.baseline_finals)} seeds); this result passes {margin}. "
+            f"Expected sensitivity improves as 1/sqrt(seeds), though the estimate "
+            f"itself wobbles at small seed counts"
         )
 
     @property
@@ -103,8 +127,9 @@ class ConvergenceComparison:
             return f"convergence unverified ({'; '.join(self.notes) or 'no data'})"
         base = (
             f"final loss {self.baseline_mean:.4f} -> {self.candidate_mean:.4f}; "
-            f"precision effect {self.precision_effect:+.4f} vs seed spread "
-            f"{self.seed_spread:.4f} ({self.effect_over_spread:.2f}x)"
+            f"precision effect {self.precision_effect:+.4f} "
+            f"= {self.effect_in_sems:.2f} standard errors "
+            f"(SE {self.pooled_sem:.4f}, run-to-run spread {self.seed_spread:.4f})"
         )
         if self.endpoint_uninformative:
             base += "; endpoint uninformative (both runs fully converged)"
@@ -123,7 +148,7 @@ def compare_convergence(
     baseline_curves: Sequence[Sequence[float]] | None = None,
     candidate_curves: Sequence[Sequence[float]] | None = None,
     min_seeds: int = 3,
-    tolerance_in_spreads: float = 1.0,
+    tolerance_in_sems: float = 2.0,
     target_loss: float | None = None,
     curve_floor_fraction: float = 0.05,
     endpoint_floor: float = 1e-3,
@@ -131,9 +156,8 @@ def compare_convergence(
     """Compare where two configurations' training runs ended up.
 
     ``baseline_finals`` and ``candidate_finals`` hold one final loss per seed.
-    ``tolerance_in_spreads`` is how many baseline seed-spreads of difference
-    count as indistinguishable; 1.0 means "no larger than the seed's own
-    influence".
+    ``tolerance_in_sems`` is how many pooled standard errors of difference count
+    as indistinguishable; 2.0 corresponds roughly to a 95% criterion.
 
     ``target_loss`` enables a rate comparison: how many recorded points each
     configuration needed to first reach it. This matters because endpoints stop
@@ -169,7 +193,7 @@ def compare_convergence(
     spread = float(np.ptp(b)) if b.size > 1 else 0.0
     effect = c_mean - b_mean
 
-    divergence = 0.0
+    per_seed_divergence: list[float] = []
     b_to_target: list[float] = []
     c_to_target: list[float] = []
     if baseline_curves and candidate_curves:
@@ -179,12 +203,13 @@ def compare_convergence(
             # Only compare while the baseline is still well above its floor.
             # Below that, both runs are effectively done and the ratio is noise
             # amplified by a shrinking denominator.
-            floor = abs(bc[0]) * curve_floor_fraction
-            n = min(len(bc), len(cc))
-            for i in range(n):
-                if abs(bc[i]) < floor:
+            curve_floor = abs(bc[0]) * curve_floor_fraction
+            worst_here = 0.0
+            for i in range(min(len(bc), len(cc))):
+                if abs(bc[i]) < curve_floor:
                     continue
-                divergence = max(divergence, abs(cc[i] - bc[i]) / abs(bc[i]))
+                worst_here = max(worst_here, abs(cc[i] - bc[i]) / abs(bc[i]))
+            per_seed_divergence.append(worst_here)
 
         if target_loss is not None:
             for curves, out in ((baseline_curves, b_to_target),
@@ -195,6 +220,13 @@ def compare_convergence(
                     )
                     if hit is not None:
                         out.append(float(hit))
+
+    # Median across seeds, not maximum: a maximum over seeds grows with the
+    # number of seeds for the same reason a range does, so it would report
+    # worse agreement the more evidence was gathered.
+    divergence = (
+        float(np.median(per_seed_divergence)) if per_seed_divergence else 0.0
+    )
 
     b_pts = float(np.mean(b_to_target)) if b_to_target else None
     c_pts = float(np.mean(c_to_target)) if c_to_target else None
@@ -214,16 +246,25 @@ def compare_convergence(
             max_curve_divergence=divergence, notes=tuple(notes),
             baseline_points_to_target=b_pts, candidate_points_to_target=c_pts,
             endpoint_uninformative=uninformative,
-            min_detectable_effect=spread * tolerance_in_spreads,
         )
 
-    # A spread of zero means every baseline seed landed on the same loss, which
-    # is possible on a deterministic toy problem. Fall back to a small relative
-    # floor so the comparison stays defined rather than dividing by zero.
-    effective_spread = spread if spread > 0 else max(abs(b_mean), 1e-8) * 0.01
-    ratio = abs(effect) / effective_spread
+    # Standard error of the difference between the two means. Each group's SEM
+    # is std/sqrt(n); the SEM of their difference is the root of the sum of
+    # squares. Unlike a range, this falls as seeds are added.
+    def _sem(a: np.ndarray) -> float:
+        if a.size < 2:
+            return 0.0
+        return float(a.std(ddof=1) / np.sqrt(a.size))
 
-    if ratio <= tolerance_in_spreads:
+    pooled = float(np.hypot(_sem(b), _sem(c)))
+    # A deterministic toy problem can give zero variance in both groups, which
+    # would divide by zero. Floor it at a small fraction of the loss scale.
+    floor = max(abs(b_mean), 1e-8) * 1e-3
+    effective_sem = max(pooled, floor)
+    sems = abs(effect) / effective_sem
+    ratio = abs(effect) / (spread if spread > 0 else floor)
+
+    if sems <= tolerance_in_sems:
         verdict = ConvergenceVerdict.INDISTINGUISHABLE
     elif effect > 0:
         verdict = ConvergenceVerdict.DEGRADED
@@ -242,5 +283,7 @@ def compare_convergence(
         max_curve_divergence=divergence,
         baseline_points_to_target=b_pts, candidate_points_to_target=c_pts,
         endpoint_uninformative=uninformative,
-        min_detectable_effect=effective_spread * tolerance_in_spreads,
+        pooled_sem=pooled,
+        effect_in_sems=effect / effective_sem,
+        min_detectable_effect=effective_sem * tolerance_in_sems,
     )
