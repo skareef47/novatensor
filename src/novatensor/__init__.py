@@ -22,6 +22,7 @@ from novatensor.measure import (
     summarize,
 )
 from novatensor.policy import Decision, EquivalenceCheck, Risk, should_accept
+from novatensor.tune import Trial, TuneResult, tune
 
 __version__ = "0.0.1.dev0"
 
@@ -37,5 +38,8 @@ __all__ = [
     "compare_wall_clock",
     "should_accept",
     "summarize",
+    "Trial",
+    "TuneResult",
+    "tune",
     "__version__",
 ]
