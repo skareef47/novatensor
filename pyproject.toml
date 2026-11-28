@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "novatensor"
+version = "0.0.1.dev0"
+description = "Automatic, verified training-configuration discovery for PyTorch"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=1.21",
+]
+
+# Deliberately NOT a hard dependency: the decision core is torch-free so it can be
+# unit-tested on machines (and CI runners) with no PyTorch and no GPU.
+[project.optional-dependencies]
+torch = ["torch>=2.1"]
+sysinfo = ["psutil>=5.9"]
+dev = ["pytest>=7", "pytest-cov"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
