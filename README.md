@@ -24,11 +24,18 @@ What NovaTensor adds is three things PyTorch does not:
 The speedup you get is a measure of how untuned your loop was, not of how fast
 NovaTensor is:
 
-| Your current loop | Realistic gain |
+| Your current loop | Gain, as measured on an RTX 3050 |
 | --- | --- |
-| `num_workers=0`, FP32, arbitrary batch size | **2–3x** |
-| Some tuning, no AMP | 1.3–1.8x |
-| Already using AMP + `torch.compile` + tuned loader | ~1.0x (nothing left to find) |
+| PyTorch defaults: `num_workers=0`, fp32 | **3.4x** |
+| Loader tuned, fp32 | 1.9x |
+| AMP already on, `num_workers=0` | 1.8x |
+| AMP + `channels_last` + tuned loader | ~1.0x (nothing left to find) |
+
+The first row is the common case and the largest number, which is the whole
+point: it measures how far the defaults are from the machine's capability, not
+anything NovaTensor invented. The last row is the honest floor -- if you already
+know what `persistent_workers` and `channels_last` do, there is nothing here for
+you but the diagnostic.
 
 If you already know what `channels_last` and `prefetch_factor` do, NovaTensor is
 a diagnostic tool for you, not a speedup. It will tell you so rather than
@@ -39,7 +46,50 @@ cuBLAS, cuDNN and Inductor represent an enormous amount of tuning for exactly
 the operations your models use; beating them is not a realistic goal, and
 pretending otherwise would be the fastest way to waste a year.
 
-## Measured results
+## Measured results: the full stack
+
+**RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch 2.4.1+cu124), small conv
+net, batch 128 at 32x32, synthetic dataset with realistic per-sample CPU cost
+(decode plus augmentation), measured through a real DataLoader.
+
+| stage | ms/step | gain |
+| --- | --- | --- |
+| PyTorch defaults (`num_workers=0`, fp32) | 62.32 | -- |
+| + `workers=2, pin_memory, persistent_workers` | 34.28 | 1.818x |
+| + bf16 autocast + channels_last | **18.23** | 1.880x on top |
+| **total** | | **3.418x** |
+
+At that point the step is at its compute floor: 18.23 ms of step against 17.59 ms
+of compute, with batches arriving every 14.86 ms across two workers and
+therefore fully hidden. The ceiling for this dataset and batch size is about
+4.2x, reached only if compute were free.
+
+### The order of the work decides whether it helps
+
+Measured on GPU-resident batches, the compute optimizations are worth 1.95x.
+Measured through a real DataLoader with PyTorch's default `num_workers=0`,
+fetching and computing are serialised and the same optimizations deliver
+roughly 1.16x -- the GPU idles for half of every step regardless of how fast it
+computes.
+
+Tune the loader first and fetching hides behind compute, the step becomes
+genuinely compute-bound, and mixed precision then delivers close to its measured
+value. Same two optimizations, same machine; the sequence decides whether the
+second one does anything.
+
+Three DataLoader keyword arguments were worth more than the entire compute
+effort (1.818x against 1.880x), needed no numerical verification because they
+change no arithmetic, and cost nothing to apply.
+
+### Latency is not throughput
+
+An earlier version of the bottleneck analysis treated per-batch fetch latency as
+a hard floor and reported that compute work was capped at 1.16x. That was wrong:
+with W workers fetching in parallel the sustainable rate is latency/W, so two
+workers turn a 29.73 ms fetch into a batch every 14.86 ms. The true cap was
+2.31x. Conflating the two understated the available win by half.
+
+## Measured results: compute in isolation
 
 **RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch 2.4.1+cu124), small conv
 net, batch 128 at 32x32, 30 timed steps after warmup. Baseline fp32: 33.4-34.3
@@ -132,11 +182,18 @@ Early development. What exists and is tested:
   cuDNN flags), gradient-equivalence checking, and the optimization lattice.
 - `novatensor.tune` — the `nt.tune()` entry point, which measures every
   configuration and returns the winner applied to the user's own loop.
-- `scripts/` — `trial_all.py` (the full lattice), `trial_convergence.py`
-  (multi-seed convergence), `trial_amp.py` (mixed precision alone).
+- `novatensor.measure.bottleneck` — attribution of step time between the data
+  pipeline and compute, with worker-throughput awareness and explicit refusal
+  when the inputs cannot describe one configuration.
+- `novatensor.adapters.dataflow` — DataLoader configuration search, with
+  Windows spawn semantics accounted for.
+- `scripts/` — `trial_full_stack.py` (pipeline then compute, end to end),
+  `trial_all.py` (the compute lattice), `trial_dataflow.py` (pipeline alone),
+  `trial_convergence.py` (multi-seed convergence), `trial_amp.py`.
 - `examples/quickstart.py` — the five-line integration, end to end.
 
-Not yet built: batch-size search and DataLoader tuning.
+Not yet built: batch-size search, and wiring the pipeline stage into
+`nt.tune()` (it currently measures compute only).
 
 ## What measuring correctly turned out to require
 
@@ -180,6 +237,27 @@ The common thread: **every one of these was a flaw in the measurement, not in
 the optimization.** Mixed precision worked correctly from the first run and
 reported ~1.62x every time. What took six iterations was building something
 trustworthy enough to say so.
+
+Two more surfaced in the pipeline work:
+
+7. **Overlap efficiency divided by a near-zero span.** With data at 0.2 ms
+   against 33.4 ms of compute there is almost nothing available to hide, so the
+   ratio reported 0% overlap -- arithmetic rather than information. The fourth
+   vanishing-denominator bug in this project, and the point at which it became a
+   design rule: every ratio of measured quantities needs an explicit guard for
+   when its denominator stops being meaningful, and the guard should suppress
+   the number rather than print a misleading one.
+8. **Advice branched on the wrong variable.** Which half is larger says nothing
+   about whether they overlap. A step measured at 62.32 ms against 29.73 ms of
+   data and 33.48 ms of compute -- perfectly serialised -- was described as
+   "compute dominates and the loader is keeping up", dismissing a 1.86x
+   available win. The advice now branches on overlap first.
+
+And one from pairing measurements taken under different configurations: an fp32
+compute figure was reported against a bf16 step time, claiming a step contained
+more compute than it took and yielding a pipeline headroom of 0.54x. The
+analysis now refuses to compute headroom when `combined < max(data, compute)`,
+since that is physically impossible and therefore a measurement error.
 
 A related class of bug, found while adding `channels_last`: state that no
 value-based check can see. `model.to(memory_format=...)` changes tensor strides,

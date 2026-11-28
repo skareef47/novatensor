@@ -1,5 +1,6 @@
 """Measurement layer: timing collection and evidence-gated comparison."""
 
+from novatensor.measure.bottleneck import Bottleneck, Constraint, attribute
 from novatensor.measure.convergence import (
     ConvergenceComparison,
     ConvergenceVerdict,
@@ -18,7 +19,10 @@ from novatensor.measure.stats import (
 )
 
 __all__ = [
+    "Bottleneck",
     "Comparison",
+    "Constraint",
+    "attribute",
     "ConvergenceComparison",
     "ConvergenceVerdict",
     "compare_convergence",
