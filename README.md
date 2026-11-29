@@ -192,6 +192,43 @@ model is as good. The project rule "do not silently change training objectives"
 draws the line exactly here, and batch size is the only knob in the package that
 crosses it.
 
+### Architecture compatibility
+
+Five architectures beyond the conv net, on the same RTX 3050. Pass means the
+package behaved correctly -- applicability detected right, equivalence measured
+without infinities, a decision reached, all state restored. It does not mean the
+optimizations helped.
+
+| architecture | baseline | channels_last offered | best candidate |
+| --- | --- | --- | --- |
+| MLP | 2.11 ms | no (correct) | all rejected, 0.57-0.62x |
+| LSTM | 3.74 ms | no (correct) | all rejected, 0.44-0.65x |
+| Transformer encoder | 10.08 ms | no (correct) | all rejected, 0.75-0.84x |
+| ViT (conv patch embed) | 14.27 ms | yes (correct) | all rejected, 0.72-0.97x |
+| Conv autoencoder | 4.67 ms | yes (correct) | all rejected, 0.52-0.88x |
+
+**Mixed precision has a minimum problem size.** Every one of these was slower
+under autocast. At 2-14 ms per step these models are kernel-launch bound rather
+than compute bound: the GPU waits on Python to queue work rather than on
+arithmetic, and autocast adds a cast before and after each operation. The
+conv net that gained 1.94x ran at 33 ms per step, comfortably above that
+threshold.
+
+This is the clearest argument for measuring rather than recommending. A static
+rule like "enable AMP on Ampere hardware" is wrong for every model in this
+table, and NovaTensor rejects it on all five without being told to.
+
+`channels_last` on `ConvTranspose2d` is worth noting specifically: transposed
+convolutions store weights as `(in, out, H, W)`, the reverse of `Conv2d`, and
+the layout change was expected to be a risk. Measured deviation was 1.79e-07
+with a norm ratio of 1.0000 -- float32 round-off, identical to the forward conv
+case. The concern was unfounded, and is now tested rather than assumed.
+
+Also detected on this machine: PyTorch's Windows build ships without flash
+attention, so transformer attention falls back to the math implementation. That
+is part of why the transformer baseline is slow and why autocast does not
+recover it.
+
 ### Convergence
 
 5 seeds x 300 steps per configuration, 25% label noise to give the loss a

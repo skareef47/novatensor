@@ -7,7 +7,11 @@ name = "novatensor"
 version = "0.0.1.dev0"
 description = "Automatic, verified training-configuration discovery for PyTorch"
 readme = "README.md"
-requires-python = ">=3.9"
+# 3.8 is supported because that is what the development machine runs. The
+# package relies on `from __future__ import annotations` throughout rather than
+# on 3.9+ builtin generics at runtime, and has been exercised on 3.8 (Windows),
+# 3.10 (Linux) and 3.13 (Linux).
+requires-python = ">=3.8"
 license = { text = "Apache-2.0" }
 dependencies = [
     "numpy>=1.21",
@@ -22,6 +26,9 @@ dev = ["pytest>=7", "pytest-cov"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[project.urls]
+Homepage = "https://github.com/skare/novatensor"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
