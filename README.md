@@ -370,12 +370,32 @@ every accept/reject decision is unit-testable on a laptop, in CI, with no GPU
 and no PyTorch installed. PyTorch appears only in thin adapter layers that
 collect timings and apply settings.
 
+## Verified on
+
+| platform | Python | torch | numpy |
+| --- | --- | --- | --- |
+| Windows, RTX 3050 | 3.8 | 2.4.1+cu124 | -- |
+| Windows, CPU only | 3.12 | 2.13.0+cpu | 2.5.2 |
+| Linux | 3.10 | -- | 2.2.6 |
+| Linux | 3.13 | -- | 2.5.3 |
+
+The two torch versions are nine minor releases apart, and the CPU-only path is
+tested separately because it is the first thing a user without a GPU hits.
+
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-pytest            # 48 tests, no GPU required
+pytest              # 172 tests, a couple of seconds, no GPU and no PyTorch
 ```
+
+The test suite needs neither a GPU nor PyTorch. That is the payoff of keeping
+the decision core free of torch: the logic that decides whether to alter
+someone's training run is testable on a free CI runner, and only the thin
+adapter layers need hardware.
+
+The hardware trials live in `scripts/` and are not part of CI -- see
+CONTRIBUTING.md for what each one measures.
 
 ## Licence
 
