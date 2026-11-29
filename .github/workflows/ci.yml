@@ -18,14 +18,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The versions the package has actually been exercised on, plus Linux
-        # for coverage of a non-Windows path.
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.8", "3.10", "3.12", "3.13"]
-        exclude:
-          # 3.8 is not available on recent macOS/Windows runner images for all
-          # combinations; keep it to Linux where it is reliable.
-          - os: windows-latest
+        python-version: ["3.10", "3.12", "3.13"]
+        include:
+          # Python 3.8 needs an explicit older image: ubuntu-latest now resolves
+          # to 24.04, which dropped 3.8 after it reached end of life in October
+          # 2024, so actions/setup-python cannot install it there. It is kept in
+          # the matrix because the package declares support for it and the
+          # development machine runs it -- dropping the test would be easier
+          # than fixing it, and would quietly make the claim unverified.
+          - os: ubuntu-22.04
             python-version: "3.8"
 
     steps:
@@ -42,6 +44,12 @@ jobs:
 
       - name: Test
         run: python -m pytest -q
+
+      - name: Show resolved dependency versions
+        # Printed so a failure in one matrix cell can be attributed to the
+        # dependency versions pip resolved there. numpy 1.x on Python 3.8 and
+        # numpy 2.x elsewhere are meaningfully different libraries.
+        run: python -c "import sys, numpy; print(sys.version); print('numpy', numpy.__version__)"
 
       - name: CPU path smoke test
         # Needs torch, which is a large download, so it runs on one
