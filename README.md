@@ -152,6 +152,46 @@ consistently ~0.7% worse in every combination, with non-overlapping confidence
 intervals. With fixed input shapes cuDNN's heuristic already chooses well, and
 autotuning only adds overhead.
 
+### Batch size
+
+Measured in samples per second, since a larger batch takes longer per step and
+may still finish an epoch sooner. 16,384-sample dataset, two workers.
+
+| batch | fp32 samples/s | bf16 + channels_last samples/s | peak VRAM (bf16) |
+| --- | --- | --- | --- |
+| 32 | 3337 | 5142 | 0.07 GB |
+| 64 | 3575 | 6625 | 0.11 GB |
+| **128** | **3754** | **7245** | 0.19 GB |
+| 256 | 3791 | 7564 | 0.34 GB |
+| 512 | 3815 | 7555 | 0.64 GB |
+| 1024 | 3830 | 7550 | 1.24 GB |
+
+Throughput saturates: above 128 the gain is 2-4%, below the 5% threshold for
+recommending a change, and batch size is the one knob here that alters training
+dynamics. So nothing is recommended, and nothing is applied.
+
+The search runs at both precisions because VRAM headroom depends on which is
+used -- half precision roughly halves the footprint, so a search at fp32 would
+recommend a batch size below what the card can actually hold during training.
+
+This table also serves as an independent check on the compute result: at batch
+128, bf16 + channels_last is 7245/3754 = **1.93x** faster in samples per second,
+against the 1.94x measured earlier by block-timed step comparison. Two
+measurements sharing no code agreeing to 1% is evidence of a kind no internal
+consistency check can provide -- which is the lesson the synchronisation bug
+taught the hard way.
+
+### Batch size is reported, never applied
+
+Mixed precision and memory layout compute the same function with different
+arithmetic; training dynamics are untouched. Batch size is not like that.
+Changing it changes the number of optimizer updates per epoch and the gradient
+noise scale, so the model you end up with is different, and the learning rate
+usually needs rescaling. A throughput measurement is silent on whether that
+model is as good. The project rule "do not silently change training objectives"
+draws the line exactly here, and batch size is the only knob in the package that
+crosses it.
+
 ### Convergence
 
 5 seeds x 300 steps per configuration, 25% label noise to give the loss a
@@ -204,8 +244,15 @@ Early development. What exists and is tested:
   `trial_convergence.py` (multi-seed convergence), `trial_amp.py`.
 - `examples/quickstart.py` — the five-line integration, end to end.
 
-Not yet built: batch-size search, and wiring the pipeline stage into
-`nt.tune()` (it currently measures compute only).
+- `novatensor.measure.throughput` and `novatensor.adapters.batchsize` —
+  samples-per-second comparison across batch sizes, with out-of-memory treated
+  as data rather than failure.
+
+Deliberately not built: native CUDA kernels. cuBLAS, cuDNN and Inductor
+represent an enormous amount of tuning for exactly the operations these models
+use, and a solo implementation beating them is not a realistic goal. The
+project's own rule was to write none until profiling demonstrated a need; that
+gate never opened, and on this evidence it should not.
 
 ## What measuring correctly turned out to require
 
