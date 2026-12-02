@@ -32,7 +32,8 @@ pip install -e ".[dev]"
 pytest
 ```
 
-No GPU and no PyTorch required: 172 tests, a couple of seconds. The decision
+No GPU and no PyTorch required: a few seconds. Tests that need real tensors
+skip themselves when PyTorch is absent. The decision
 core imports only numpy, which is what makes that possible. Keep it that way --
 if a change makes `novatensor.measure` or `novatensor.policy` import torch, the
 correctness of every accept/reject decision becomes untestable in CI.
@@ -49,6 +50,20 @@ python scripts/trial_architectures.py   # five non-conv architectures
 python scripts/trial_batchsize.py       # samples/sec across batch sizes
 python scripts/smoke_cpu.py             # the no-GPU path
 ```
+
+`scripts/validate_hardware.py` runs the whole sequence (environment check, the
+real-torch CPU tests, `tests/test_cuda_hardware.py`, the three main trial
+scripts and the full suite) and writes a log per step plus `summary.md` under
+`hw_validation/<timestamp>/`. That folder is local evidence, not source.
+
+**TF32 and `channels_last`.** On Ampere and newer GPUs PyTorch runs cuDNN
+convolutions in TF32 by default. The NHWC (`channels_last`) kernels then round
+differently from the NCHW ones: on an RTX 3050 Laptop the fp32 `channels_last`
+direction deviation measured about 2e-6 on a plain conv stack and 3e-5 with
+max-pool, against about 1e-7 with `torch.backends.cudnn.allow_tf32 = False`.
+`FP32_REORDER_FLOOR` assumes the latter, so the check can show `channels_last` as
+many times its floor on such GPUs. That errs on the strict side. If you change
+the floor, do it deliberately: it loosens what `tune()` accepts.
 
 ## Adding an optimization
 

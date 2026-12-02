@@ -46,6 +46,20 @@ cuBLAS, cuDNN and Inductor represent an enormous amount of tuning for exactly
 the operations your models use; beating them is not a realistic goal, and
 pretending otherwise would be the fastest way to waste a year.
 
+## About the figures below
+
+Every speed, memory and convergence figure in this README is a measurement made
+by the author on the one machine named beside it. None were re-measured when the
+equivalence check was reworked (see "What measuring correctly turned out to
+require", items 9 and 10), and this repository's test suite cannot reproduce them:
+it runs without a GPU. The timing figures do not depend on that rework. The
+**numerical-equivalence** figures do: any deviation recorded before it for a
+`channels_last` or `cudnn.benchmark` candidate compared that candidate with itself
+rather than with the original. Re-run `scripts/trial_all.py`,
+`scripts/trial_architectures.py` and `scripts/trial_full_stack.py` on your own
+hardware to get figures you can rely on; they now use the same reference-capture
+code as `nt.tune()`.
+
 ## Measured results: the full stack
 
 **RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch 2.4.1+cu124), small conv
@@ -101,7 +115,7 @@ mechanism. Only comparing the prediction against an independent end-to-end
 training run exposed it. Self-consistency checks catch errors in a measurement;
 only an independent measurement catches an error in the instrument.
 
-## Measured results: compute in isolation## Measured results: compute in isolation
+## Measured results: compute in isolation
 
 **RTX 3050 Laptop GPU** (4 GB, sm_86, Windows, torch 2.4.1+cu124), small conv
 net, batch 128 at 32x32, 30 timed steps after warmup. Baseline fp32: 33.4-34.3
@@ -220,9 +234,15 @@ table, and NovaTensor rejects it on all five without being told to.
 
 `channels_last` on `ConvTranspose2d` is worth noting specifically: transposed
 convolutions store weights as `(in, out, H, W)`, the reverse of `Conv2d`, and
-the layout change was expected to be a risk. Measured deviation was 1.79e-07
-with a norm ratio of 1.0000 -- float32 round-off, identical to the forward conv
-case. The concern was unfounded, and is now tested rather than assumed.
+the layout change was expected to be a risk. An earlier figure for it (1.79e-07)
+came from a run that compared the `channels_last` model with itself (see items 9
+and 10 below) and is withdrawn. After the reference was fixed,
+`scripts/trial_architectures.py` was re-run on an RTX 3050 Laptop GPU (PyTorch
+2.4.1+cu124, cuDNN 9.1, Windows 10), and the `ConvAutoencoder` (two `Conv2d`, two
+`ConvTranspose2d`) measured a direction deviation of 2.98e-07 with a norm ratio of
+1.0000 against the untouched original, with `channels_last` accepted at 1.494x
+(one run on a laptop GPU, so the speedup is indicative only). That is one small
+model on one GPU, not a general guarantee.
 
 Also detected on this machine: PyTorch's Windows build ships without flash
 attention, so transformer attention falls back to the math implementation. That
@@ -329,6 +349,20 @@ The convergence comparison repeated the pattern twice more:
    gives the loss a non-trivial floor, and the comparison refuses to issue a
    verdict when the baseline converges below 1e-3.
 
+And two in how the original was captured and judged:
+
+9. **The reference was not the original.** Each candidate's gradients were
+   compared with a reference rebuilt after that candidate's process-wide settings
+   (`cudnn.benchmark`) and memory layout (`channels_last`) had already been
+   applied, so a candidate that changed only those was compared with itself and
+   read as bit-identical. The reference is now captured once, from the untouched
+   original, and every candidate is compared with it, whatever order they run in.
+10. **A check that did not run looked like a pass.** With no verified batches,
+    or a reference that was empty, NaN, or so large its norm overflowed, the
+    deviation fields kept their defaults of zero deviation and a norm ratio of one,
+    which read as a perfect match. Zero verified batches is now rejected at every
+    risk level, including aggressive.
+
 The common thread: **every one of these was a flaw in the measurement, not in
 the optimization.** Mixed precision worked correctly from the first run and
 reported ~1.62x every time. What took six iterations was building something
@@ -360,7 +394,10 @@ value-based check can see. `model.to(memory_format=...)` changes tensor strides,
 and `load_state_dict` preserves the destination's layout, so restoring a state
 dict does not undo a layout change. `torch.backends.cudnn.benchmark` is
 process-global and leaks into the user's own training after tuning returns. Both
-are snapshotted explicitly and verified restored at the end of every trial run.
+are snapshotted explicitly and restored after every trial, including trials that
+raise. Tuning only ever turns `cudnn.benchmark` on, for the one candidate being
+measured: a user who already has it on keeps it, both while tuning (so candidates
+are judged against their real setting) and after `TuneResult.prepare()`.
 
 ## Design: why the core has no torch dependency
 
@@ -386,10 +423,13 @@ tested separately because it is the first thing a user without a GPU hits.
 
 ```bash
 pip install -e ".[dev]"
-pytest              # 172 tests, a couple of seconds, no GPU and no PyTorch
+pytest              # a few seconds; no GPU needed
 ```
 
-The test suite needs neither a GPU nor PyTorch. That is the payoff of keeping
+The test suite needs neither a GPU nor PyTorch: the tests that exercise real
+tensors skip themselves when PyTorch is not installed, and none of them need CUDA.
+Behaviour that depends on a GPU (cuDNN, tensor-core kernels, autocast on CUDA) is
+checked only by the hardware trials in `scripts/`. That is the payoff of keeping
 the decision core free of torch: the logic that decides whether to alter
 someone's training run is testable on a free CI runner, and only the thin
 adapter layers need hardware.
