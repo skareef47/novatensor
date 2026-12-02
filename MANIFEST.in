@@ -1,0 +1,7 @@
+# The sdist includes tests/test_*.py automatically. These are what those tests need
+# to run from a source distribution: conftest.py puts tests/ on sys.path,
+# torch_stub.py is the shared fake torch, and test_trial_scripts.py reads scripts/.
+include tests/conftest.py
+include tests/torch_stub.py
+include scripts/trial_*.py
+include scripts/smoke_cpu.py

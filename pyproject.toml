@@ -4,31 +4,64 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "novatensor"
-version = "0.0.1.dev0"
+dynamic = ["version"]
 description = "Automatic, verified training-configuration discovery for PyTorch"
 readme = "README.md"
 # 3.8 is supported because that is what the development machine runs. The
 # package relies on `from __future__ import annotations` throughout rather than
 # on 3.9+ builtin generics at runtime, and has been exercised on 3.8 (Windows),
-# 3.10 (Linux) and 3.13 (Linux).
+# 3.10, 3.12 and 3.13.
 requires-python = ">=3.8"
 license = { text = "Apache-2.0" }
+authors = [{ name = "skareef47" }]
+keywords = [
+    "pytorch", "training", "performance", "mixed-precision", "amp",
+    "benchmark", "profiling", "channels-last", "dataloader",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Benchmark",
+]
+# numpy only. PyTorch is deliberately *not* a hard dependency: the modules that
+# decide whether to alter someone's training run import nothing but numpy, which
+# is what makes that logic testable without a GPU. Installing novatensor must
+# not drag in a 2 GB CUDA wheel for someone who only wants to read the report.
 dependencies = [
     "numpy>=1.21",
 ]
 
-# Deliberately NOT a hard dependency: the decision core is torch-free so it can be
-# unit-tested on machines (and CI runners) with no PyTorch and no GPU.
 [project.optional-dependencies]
 torch = ["torch>=2.1"]
 sysinfo = ["psutil>=5.9"]
 dev = ["pytest>=7", "pytest-cov"]
 
+[project.urls]
+Homepage = "https://github.com/skareef47/novatensor"
+Repository = "https://github.com/skareef47/novatensor"
+Issues = "https://github.com/skareef47/novatensor/issues"
+Changelog = "https://github.com/skareef47/novatensor/releases"
+
+# Read from novatensor.__version__ so the number lives in exactly one place.
+# Two declarations drift, and the failure is silent: a bug report says one
+# version while the index shows another.
+[tool.setuptools.dynamic]
+version = { attr = "novatensor.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[project.urls]
-Homepage = "https://github.com/skare/novatensor"
+[tool.setuptools.package-data]
+novatensor = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
