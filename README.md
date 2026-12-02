@@ -19,6 +19,34 @@ What NovaTensor adds is three things PyTorch does not:
 3. **It refuses changes that alter your model's maths.** Gradients are compared
    before and after; anything beyond your chosen tolerance is rejected.
 
+## Install
+
+```bash
+pip install novatensor            # numpy only; use the PyTorch you already have
+pip install "novatensor[torch]"   # also pulls in PyTorch (see pytorch.org for CUDA builds)
+```
+
+Then wrap your existing loop; NovaTensor never takes it over:
+
+```python
+import novatensor as nt
+
+result = nt.tune(model, optimizer, loss_fn, loader)   # measures, then decides
+loader = result.loader                                # tuned (or your original)
+result.prepare(model)
+# in your loop: x = result.input(x); with result.autocast(): ...;
+#               result.backward(loss); result.step(optimizer)
+print(result.report())
+```
+
+`examples/quickstart.py` shows the before and after side by side. Nothing is
+changed unless it measured faster *and* kept your gradients within tolerance, and
+your model, optimizer state and RNG are restored after every trial.
+
+Releases before 0.1.1 predate the reference-gradient fix (a candidate that changed
+only `channels_last` or `cudnn.benchmark` used to be compared with itself) and the
+real-GPU validation described below. Use 0.1.1 or later.
+
 ## Honest expectations
 
 The speedup you get is a measure of how untuned your loop was, not of how fast
