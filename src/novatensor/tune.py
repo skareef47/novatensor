@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator
 
 from novatensor.capabilities import Capabilities, probe
 from novatensor.measure import Comparison, WallClockComparison, compare, compare_wall_clock, summarize
@@ -124,7 +124,8 @@ class TuneResult:
     def prepare(self, model: Any) -> Any:
         """Apply the one-off parts of the winning configuration to a model.
 
-        Converts memory format and sets global backend flags. Call once before
+        Converts memory format and enables the global backend flags the winner
+        needs (it never disables one the caller already enabled). Call once before
         training; calling it twice is harmless. A no-op when nothing was
         accepted, so the same code runs on a machine where no optimization won.
 
@@ -141,7 +142,10 @@ class TuneResult:
 
         if self.config.channels_last:
             layout.apply_to_model(model)
-        torch.backends.cudnn.benchmark = bool(self.config.cudnn_benchmark)
+        # Enable only. A winner that did not need the flag says nothing about it,
+        # so a user who already turned it on keeps it.
+        if self.config.cudnn_benchmark:
+            torch.backends.cudnn.benchmark = True
         return model
 
     def input(self, x: Any) -> Any:
@@ -240,6 +244,35 @@ def _is_dataloader(obj: Any) -> bool:
     sampler to rebuild from, so there is nothing to configure.
     """
     return all(hasattr(obj, a) for a in ("dataset", "batch_size", "sampler"))
+
+
+def _is_out_of_memory(exc: BaseException) -> bool:
+    """Whether ``exc`` is a GPU out-of-memory error.
+
+    Recognised by name and message rather than by ``torch.cuda.OutOfMemoryError``
+    so this stays importable and testable without torch, and so older torch
+    versions that raised a plain ``RuntimeError("CUDA out of memory ...")`` are
+    covered too.
+    """
+    return type(exc).__name__ == "OutOfMemoryError" or (
+        isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+    )
+
+
+def _attempt(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, str | None, bool]:
+    """Run one candidate measurement; return ``(value, error, out_of_memory)``.
+
+    A candidate that fails -- out of memory, an operator that rejects a dtype, a
+    compiler that cannot build -- is a result about that candidate, not a reason
+    to abort the whole search and discard everything measured so far. Only
+    ``Exception`` is caught, so Ctrl-C still stops the run. Model, optimizer, RNG
+    and global flags are restored by the enclosing ``preserved`` block either way.
+    """
+    try:
+        return fn(*args, **kwargs), None, False
+    except Exception as exc:  # noqa: BLE001 - failure is data here, see above
+        text = str(exc).splitlines()[0] if str(exc) else ""
+        return None, f"{type(exc).__name__}: {text}".rstrip(": "), _is_out_of_memory(exc)
 
 
 def _time_through_loader(
@@ -346,19 +379,26 @@ def tune(
     from novatensor.adapters import configs as cfg
     from novatensor.adapters import dataflow, layout
     from novatensor.adapters.configs import TrainingConfig
-    from novatensor.adapters.equivalence import check_equivalence
     from novatensor.adapters.timing import (
         fixed_batches,
         preserved,
         probe_blocks,
-        probe_steps,
+        released_memory,
     )
     from novatensor.measure import attribute
 
-    caps = probe()
+    try:
+        device = next(model.parameters()).device
+    except StopIteration:
+        raise ValueError(
+            "tune() needs a model with at least one parameter, to know which "
+            "device it lives on and to have something to measure"
+        ) from None
+    # The model's device decides what applies; a GPU elsewhere in the machine
+    # does not make CUDA candidates meaningful for a CPU model.
+    caps = probe().for_device(getattr(device, "type", "cpu"))
     result = TuneResult(capabilities=caps)
     result.loader = data
-    device = next(model.parameters()).device
     device_type = "cuda" if caps.is_cuda else "cpu"
     plain = TrainingConfig()
 
@@ -393,9 +433,13 @@ def tune(
     can_tune_loader = tune_loader and _is_dataloader(data)
     if can_tune_loader:
         with preserved(model, optimizer):
-            default_t = _time_through_loader(
-                model, optimizer, loss_fn, data, device, plain
+            default_t, default_error, _ = _attempt(
+                _time_through_loader, model, optimizer, loss_fn, data, device, plain
             )
+        if default_error is not None or not default_t:
+            say(f"baseline measurement through your loader failed "
+                f"({default_error}); leaving your setup alone")
+            return result
         default_s = summarize(default_t, label="default").median_s
         data_s = summarize(
             dataflow.time_fetches(data, measure_steps), label="fetch"
@@ -450,42 +494,75 @@ def tune(
             say("loader: no configuration beat your current one")
 
     # ---------------- stage 3: compute, through the tuned loader ----------------
-    candidates = cfg.enumerate_configs(caps, model)
+    # cudnn.benchmark is only a candidate when the user has it off: with it already
+    # on, "on" is the original, and there is nothing to measure.
+    candidates = cfg.enumerate_configs(
+        caps, model,
+        include_cudnn_benchmark=not bool(torch.backends.cudnn.benchmark),
+    )
     if not candidates:
         say("no compute optimizations apply on this hardware")
         return result
     say(f"measuring {len(candidates)} compute configurations")
 
+    # Every candidate is judged against the untouched original, captured once,
+    # here, before any candidate has changed a process-wide flag or the model's
+    # layout. Rebuilding it per candidate let a candidate shape its own reference:
+    # one that changed only channels_last or cudnn.benchmark was compared with
+    # itself and read as "identical". The original runs in whatever state the
+    # caller left things, so no candidate's flags are applied here. The capture
+    # and the per-candidate comparison are `cfg.capture_original` and
+    # `cfg.compare_candidate`, shared with the trial scripts. Warming up moves
+    # the weights, so it happens inside `preserved`.
+    with preserved(model, optimizer):
+        reference, reference_error, _ = _attempt(
+            cfg.capture_original, model, optimizer, loss_fn, device,
+            cached[:equivalence_batches],
+            warmup_steps=warmup_steps, warmup_batches=cached,
+        )
+
+    def reject(cand: TrainingConfig, error: str | None, oom: bool) -> None:
+        """Record a candidate that could not be measured, and free its memory."""
+        reason = (
+            "rejected: ran out of GPU memory" if oom
+            else f"rejected: failed to run ({error})"
+        )
+        result.trials.append(Trial(name=cand.name, decision=Decision(False, reason)))
+        say(result.trials[-1].describe())
+        # Only now: the failed call's traceback, which pins its tensors, is gone.
+        with released_memory(device_type):
+            pass
+
     for cand in candidates:
+        if reference is None:
+            # Without the original's gradients no candidate can be verified, and
+            # "could not check" must never be allowed to read as "no difference".
+            result.trials.append(Trial(name=cand.name, decision=Decision(
+                False,
+                "rejected: could not verify -- your original configuration's "
+                f"reference gradients could not be computed ({reference_error})",
+            )))
+            say(result.trials[-1].describe())
+            continue
         with preserved(model, optimizer):
-            cfg.apply_globals(cand)
-            if cand.channels_last:
-                layout.apply_to_model(model)
-            warm = cfg.make_step(model, optimizer, loss_fn, device, plain)
-            for i in range(warmup_steps):
-                warm(cached[i % len(cached)])
-            eq = check_equivalence(
-                model, optimizer, cached[:equivalence_batches],
-                reference_step=cfg.make_step(
-                    model, optimizer, loss_fn, device, plain, backward_only=True
-                ),
-                candidate_step=cfg.make_step(
-                    model, optimizer, loss_fn, device, cand,
-                    backward_only=True, manual_scale=cand.equiv_scale,
-                ),
-                grad_scale=cand.equiv_scale,
-                deviation_floor=cand.deviation_floor,
+            eq, eq_error, eq_oom = _attempt(
+                cfg.compare_candidate,
+                model, optimizer, loss_fn, device, cand, reference,
             )
+        if eq_error is not None:
+            reject(cand, eq_error, eq_oom)
+            continue
 
         with preserved(model, optimizer):
             cfg.apply_globals(cand)
             if cand.channels_last:
                 layout.apply_to_model(model)
             if can_tune_loader:
-                t = _time_through_loader(
-                    model, optimizer, loss_fn, best_loader, device, cand
+                t, res_error, res_oom = _attempt(
+                    _time_through_loader,
+                    model, optimizer, loss_fn, best_loader, device, cand,
                 )
-                res_error, res_oom, peak = None, False, 0
+                peak = 0
             else:
                 probe_res = probe_blocks(
                     cfg.indexed(
@@ -516,19 +593,8 @@ def tune(
                 label=f"{cand.name} (isolated)", device_type=device_type,
             )
 
-        if res_oom:
-            result.trials.append(Trial(
-                name=cand.name,
-                decision=Decision(False, "rejected: ran out of GPU memory"),
-            ))
-            say(result.trials[-1].describe())
-            continue
-        if res_error or not t:
-            result.trials.append(Trial(
-                name=cand.name,
-                decision=Decision(False, f"rejected: failed to run ({res_error})"),
-            ))
-            say(result.trials[-1].describe())
+        if res_oom or res_error or not t:
+            reject(cand, res_error, res_oom)
             continue
 
         steady = compare(best_t, t, baseline_label="tuned",
@@ -549,6 +615,8 @@ def tune(
                 result.isolated_compute_speedup = max(
                     result.isolated_compute_speedup, iso.speedup
                 )
+
+    reference = None  # free its snapshot before anything else is reported
 
     winners = [
         (t, c) for t in result.accepted for c in candidates if c.name == t.name

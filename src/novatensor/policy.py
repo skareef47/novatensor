@@ -14,6 +14,7 @@ run is allowed to be altered.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import Enum
 
@@ -64,6 +65,11 @@ class EquivalenceCheck:
     batches_compared: int
     #: Diagnostic only: largest elementwise relative deviation seen.
     max_elementwise_deviation: float = 0.0
+    #: True if the *original* configuration's own gradients were NaN or Inf, so
+    #: there was nothing trustworthy to compare against. This is "could not
+    #: verify", not a fault of the candidate: it is reported separately from
+    #: ``produced_non_finite``. Defaults to False so existing callers are unchanged.
+    reference_non_finite: bool = False
     #: Batches skipped because the GradScaler was still calibrating its scale.
     #: Expected to be non-zero on the first FP16 batches and is not a fault.
     scaler_overflow_batches: int = 0
@@ -110,10 +116,19 @@ class EquivalenceCheck:
 
     @property
     def is_bitwise_identical(self) -> bool:
+        """True only if batches were actually compared and every one matched.
+
+        A check that compared nothing (``batches_compared == 0``) or whose
+        reference was unusable carries the dataclass defaults -- zero deviation,
+        unit norm ratio -- which are indistinguishable from a perfect match
+        unless the evidence behind them is checked too.
+        """
         return (
-            self.direction_deviation == 0.0
-            and self.norm_ratio == 1.0
+            self.batches_compared > 0
+            and not self.reference_non_finite
             and not self.produced_non_finite
+            and self.direction_deviation == 0.0
+            and self.norm_ratio == 1.0
         )
 
 
@@ -143,9 +158,9 @@ TOLERANCE: dict[Risk, float] = {
 #: precision limit rather than a fixed number, because a fixed number cannot be
 #: fair to two formats at once.
 #:
-#: Measured on an RTX 3050: bf16 (8 mantissa bits, floor 2**-8 = 3.9e-3) showed
-#: 6.2e-3, about 1.6x its floor; fp16 (10 bits, floor 9.8e-4) showed 7.8e-4,
-#: below its own floor. Both are healthy. A fixed 1e-3 limit admitted fp16 and
+#: Measured on an RTX 3050: bf16 (8 significant bits, floor 2**-8 = 3.9e-3) showed
+#: 6.2e-3, about 1.6x its floor; fp16 (11 significant bits, floor 2**-11 = 4.9e-4)
+#: showed 7.8e-4, also about 1.6x. Both are healthy. A fixed 1e-3 limit admitted fp16 and
 #: made bf16 impossible to accept at any threshold -- which was a mis-calibration
 #: of the gate, not a finding about bf16.
 FLOOR_MULTIPLE: dict[Risk, float] = {
@@ -203,12 +218,50 @@ def should_accept(
     """
     tolerance = deviation_limit(risk, equivalence.expected_deviation_floor)
 
+    # 0. If the reference itself is NaN/Inf there is nothing to compare against.
+    #    That is "could not verify" at every risk level -- a model that does not
+    #    train does not become safe to alter because the user asked for
+    #    aggressive -- and it is not the candidate's fault, so it is checked
+    #    before the candidate's own non-finite flag (which it would also cause).
+    if equivalence.reference_non_finite:
+        return Decision(
+            False,
+            "rejected: could not verify -- your original configuration's own "
+            "gradients are NaN or Inf, so there is nothing to compare against; "
+            "fix the original training run first",
+        )
+
     # 1. Correctness is not tradeable. A NaN or Inf gradient means the run is
     #    already dead; no measured speedup can offset that.
     if equivalence.produced_non_finite:
         return Decision(
             False,
             "rejected: produced NaN or Inf gradients, which would corrupt training",
+        )
+
+    # 1b. A deviation or norm ratio that is itself NaN/Inf measures nothing, and
+    #     NaN in particular compares false against every limit below, so it would
+    #     fall through them all and read as a pass.
+    if not (
+        math.isfinite(equivalence.direction_deviation)
+        and math.isfinite(equivalence.norm_ratio)
+    ):
+        return Decision(
+            False,
+            "rejected: could not verify -- the equivalence measurement was not a "
+            "finite number, so it cannot show the maths is unchanged",
+        )
+
+    # 2a. No evidence at all is never acceptable, at any risk level. Aggressive
+    #     waives *thin* evidence (rule 2), not *absent* evidence: with zero
+    #     verified batches the deviation fields hold their defaults, which read
+    #     as a perfect match, so accepting would approve a check that never ran.
+    if equivalence.batches_compared <= 0:
+        return Decision(
+            False,
+            "rejected: could not verify -- 0 batch(es) were compared for numerical "
+            "equivalence, so nothing was checked; at least one verified batch is "
+            "required at every risk level, aggressive included",
         )
 
     # 2. Unverified is not the same as verified. Accepting on one or two batches
@@ -287,6 +340,17 @@ def should_accept(
     #    proven on the user's own hardware; applying an unproven one would break
     #    exactly the guarantee that makes it worth installing.
     if steady.verdict is Verdict.UNRELIABLE:
+        # Aggressive applies what it could not verify, but not what its own best
+        # estimate says is slower: "too noisy to prove" still leaves a point
+        # estimate, and it points the wrong way.
+        if risk is Risk.AGGRESSIVE and steady.speedup < 1.0:
+            return Decision(
+                False,
+                f"rejected: machine too noisy to measure reliably "
+                f"({'; '.join(steady.notes) or 'insufficient samples'}), and the "
+                f"best estimate is slower ({steady.speedup:.3f}x), so not applied "
+                f"even at aggressive",
+            )
         if risk is Risk.AGGRESSIVE:
             return Decision(
                 True,
@@ -320,6 +384,19 @@ def should_accept(
                 False,
                 f"rejected: {wall.overhead_s:.1f}s of startup cost that never pays "
                 f"back, since each step is no faster",
+            )
+        if wall.breakeven_steps == 0:
+            # No startup cost was recorded, so nothing explains why a candidate
+            # that is faster per step lost over the whole run. The two
+            # measurements disagree; trusting either would be a guess.
+            return Decision(
+                False,
+                f"rejected: each step is faster ({steady.speedup:.2f}x) but the "
+                f"whole run was not ({wall.speedup:.3f}x, "
+                f"{wall.baseline_total_s:.2f}s -> {wall.candidate_total_s:.2f}s) "
+                f"and no startup cost explains the difference, so the two "
+                f"measurements disagree; keeping your original configuration "
+                f"rather than guessing",
             )
         if planned_steps is not None and wall.breakeven_steps > planned_steps:
             return Decision(

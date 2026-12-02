@@ -51,6 +51,41 @@ def equiv(dev=1e-5, non_finite=False, batches=8, norm_ratio=1.0):
     )
 
 
+# --- rule 1b: the reference itself is broken --------------------------------
+
+def _eq_reference_broken(candidate_non_finite=False):
+    return EquivalenceCheck(
+        direction_deviation=0.0, norm_ratio=1.0,
+        produced_non_finite=candidate_non_finite, batches_compared=0,
+        reference_non_finite=True,
+    )
+
+
+@pytest.mark.parametrize("risk", list(Risk))
+def test_a_broken_reference_is_never_accepted_and_is_not_blamed_on_the_candidate(risk):
+    """If the original configuration's own gradients are NaN there is nothing to
+    compare against. That is "could not verify", and it must hold at every risk
+    level: a model that does not train does not become safe to alter because the
+    user asked for aggressive."""
+    d = should_accept(steady(Verdict.FASTER), wall(), _eq_reference_broken(), risk)
+    assert not d.accept
+    assert "could not verify" in d.reason
+    assert "original" in d.reason
+    assert "produced NaN" not in d.reason     # not the candidate's fault
+
+
+def test_a_broken_reference_outranks_a_non_finite_candidate():
+    """When the reference is NaN the candidate is expected to be NaN too."""
+    d = should_accept(steady(Verdict.FASTER), wall(),
+                      _eq_reference_broken(candidate_non_finite=True), Risk.BALANCED)
+    assert "could not verify" in d.reason
+
+
+def test_reference_flag_defaults_to_false_so_existing_callers_are_unaffected():
+    assert equiv().reference_non_finite is False
+    assert should_accept(steady(Verdict.FASTER), wall(), equiv(0.0), Risk.BALANCED).accept
+
+
 # --- rule 2: thin evidence -------------------------------------------------
 
 @pytest.mark.parametrize("risk", [Risk.CONSERVATIVE, Risk.BALANCED])
@@ -115,6 +150,34 @@ def test_unreliable_is_applied_only_at_aggressive_and_says_so():
     assert "unproven" in d.reason
 
 
+@pytest.mark.parametrize("speedup", [0.6, 0.99])
+def test_aggressive_never_applies_an_unreliable_candidate_that_measured_slower(speedup):
+    """'Too noisy to prove' is not 'too noisy to tell which way it points'.
+
+    Aggressive accepts what it could not verify, but the point estimate is still
+    evidence: a candidate whose best guess is slower must not be applied.
+    """
+    d = should_accept(steady(Verdict.UNRELIABLE, speedup), wall(speedup), equiv(0.0),
+                      Risk.AGGRESSIVE)
+    assert not d.accept
+    assert "slower" in d.reason
+    assert f"{speedup:.3f}x" in d.reason
+
+
+@pytest.mark.parametrize("speedup", [1.0, 1.5])
+def test_aggressive_still_applies_an_unreliable_candidate_that_is_not_slower(speedup):
+    d = should_accept(steady(Verdict.UNRELIABLE, speedup), wall(speedup), equiv(0.0),
+                      Risk.AGGRESSIVE)
+    assert d.accept
+    assert "unproven" in d.reason
+
+
+def test_unreliable_and_slower_is_still_rejected_at_the_other_levels():
+    for risk in (Risk.CONSERVATIVE, Risk.BALANCED):
+        d = should_accept(steady(Verdict.UNRELIABLE, 0.6), wall(0.6), equiv(0.0), risk)
+        assert not d.accept
+
+
 # --- rule 6: trivial gains ------------------------------------------------
 
 def test_sub_threshold_gain_is_not_worth_the_churn():
@@ -126,6 +189,40 @@ def test_sub_threshold_gain_is_not_worth_the_churn():
 
 
 # --- rule 7: wall-clock amortisation --------------------------------------
+
+@pytest.mark.parametrize("risk", list(Risk))
+def test_faster_per_step_but_slower_overall_with_no_startup_cost_is_rejected(risk):
+    """The two measurements disagree and nothing explains why.
+
+    A startup cost is the only legitimate reason for a per-step win to lose on
+    wall clock. With none recorded (breakeven 0), accepting would claim the
+    candidate "pays for itself after 0 steps" while the run as a whole was slower.
+    """
+    d = should_accept(
+        steady(Verdict.FASTER, 1.5), wall(0.995, overhead=0.0, breakeven=0),
+        equiv(0.0), risk,      # zero deviation: reach the wall-clock rule at every level
+    )
+    assert not d.accept
+    assert "disagree" in d.reason
+    assert "after 0 steps" not in d.reason
+
+
+def test_a_real_startup_cost_with_a_finite_breakeven_is_still_accepted():
+    d = should_accept(
+        steady(Verdict.FASTER, 1.5), wall(0.9, overhead=3.0, breakeven=40),
+        equiv(1e-5), Risk.BALANCED, planned_steps=1000,
+    )
+    assert d.accept
+    assert "40 steps" in d.reason
+
+
+def test_wall_clock_win_with_no_overhead_is_unaffected():
+    d = should_accept(
+        steady(Verdict.FASTER, 1.5), wall(1.5, overhead=0.0, breakeven=0),
+        equiv(1e-5), Risk.BALANCED,
+    )
+    assert d.accept
+    assert "after 0 steps" not in d.reason
 
 def test_compile_is_kept_on_a_long_run_and_states_the_breakeven():
     """The case this rule exists for: slower on the probe, much faster in reality."""
@@ -307,8 +404,8 @@ def test_conditioning_ratio_is_computed_not_assumed():
 # The numbers in this section are measurements from an RTX 3050 Laptop GPU
 # (torch 2.4.1+cu124, small conv net, batch 128), not estimates.
 
-BF16_FLOOR = 2.0 ** -8   # 3.906e-3
-FP16_FLOOR = 2.0 ** -10  # 9.766e-4
+BF16_FLOOR = 2.0 ** -8   # 3.906e-3  (8 significant bits)
+FP16_FLOOR = 2.0 ** -11  # 4.883e-4  (11 significant bits; same convention as bf16)
 BF16_MEASURED = 6.21e-3
 FP16_MEASURED = 7.83e-4
 
@@ -367,8 +464,8 @@ def test_deviation_far_above_the_floor_is_still_caught():
 def test_floor_relative_judgement_is_fair_across_formats():
     """Equal multiples of their own floors must get equal treatment.
 
-    This is the property a fixed threshold cannot have: bf16 is four times
-    coarser than fp16, so any single number is either too lax for one or
+    This is the property a fixed threshold cannot have: bf16 is
+    eight times coarser than fp16, so any single number is either too lax for one or
     impossible for the other.
     """
     for mult in (1.5, 3.0):
@@ -390,3 +487,63 @@ def test_floor_of_zero_falls_back_to_absolute_limits():
         _eq_fmt(1e-2, floor=0.0), Risk.BALANCED,
     )
     assert not d.accept
+
+
+# --- rule 2a: zero verified batches is never "verified", at any risk level ---
+
+def _eq_zero_batches(**kw):
+    return EquivalenceCheck(
+        direction_deviation=0.0, norm_ratio=1.0, produced_non_finite=False,
+        batches_compared=0, **kw,
+    )
+
+
+@pytest.mark.parametrize("risk", list(Risk))
+def test_zero_verified_batches_is_rejected_at_every_risk_level(risk):
+    """AGGRESSIVE waives *thin* evidence (fewer than MIN_EQUIVALENCE_BATCHES), not
+    *no* evidence. With zero batches the deviation fields are their defaults,
+    0.0 and 1.0, which read as a perfect match -- exactly what a check that never
+    ran must not be able to claim."""
+    d = should_accept(steady(Verdict.FASTER, 3.0), wall(3.0), _eq_zero_batches(), risk)
+
+    assert not d.accept
+    assert "could not verify" in d.reason
+    assert "0 batch" in d.reason
+
+
+@pytest.mark.parametrize("risk", list(Risk))
+def test_zero_batches_is_not_rescued_by_a_great_speedup_or_a_noisy_machine(risk):
+    for verdict in (Verdict.FASTER, Verdict.UNRELIABLE):
+        d = should_accept(steady(verdict, 5.0), wall(5.0), _eq_zero_batches(), risk)
+        assert not d.accept
+
+
+def test_aggressive_still_accepts_thin_but_nonzero_evidence():
+    """The waiver for thin evidence is the documented AGGRESSIVE trade; keep it."""
+    thin = EquivalenceCheck(1e-5, 1.0, False, 1, reference_grad_norm=1.0, param_norm=10.0)
+    assert should_accept(steady(Verdict.FASTER, 1.6), wall(1.6), thin, Risk.AGGRESSIVE).accept
+
+
+@pytest.mark.parametrize("bad", [
+    dict(batches_compared=0),
+    dict(reference_non_finite=True),
+    dict(produced_non_finite=True),
+], ids=["nothing-compared", "reference-non-finite", "candidate-non-finite"])
+def test_an_unverified_check_is_never_called_bitwise_identical(bad):
+    """Defaults (0.0 deviation, 1.0 ratio) are what an empty check looks like."""
+    fields = dict(direction_deviation=0.0, norm_ratio=1.0,
+                  produced_non_finite=False, batches_compared=8)
+    fields.update(bad)
+    assert not EquivalenceCheck(**fields).is_bitwise_identical
+
+
+def test_non_finite_numbers_in_the_check_are_never_read_as_a_match():
+    """`max(0.0, nan)` is 0.0, so a NaN that reaches the policy must not pass."""
+    nan = float("nan")
+    for e in (
+        EquivalenceCheck(nan, 1.0, False, 8, reference_grad_norm=1.0, param_norm=10.0),
+        EquivalenceCheck(0.0, nan, False, 8, reference_grad_norm=1.0, param_norm=10.0),
+        EquivalenceCheck(float("inf"), 1.0, False, 8, reference_grad_norm=1.0, param_norm=10.0),
+    ):
+        for risk in Risk:
+            assert not should_accept(steady(Verdict.FASTER, 3.0), wall(3.0), e, risk).accept

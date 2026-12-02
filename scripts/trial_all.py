@@ -20,8 +20,11 @@ import torch.nn as nn
 
 from novatensor.adapters import configs as cfg
 from novatensor.adapters import layout
-from novatensor.adapters.configs import TrainingConfig
-from novatensor.adapters.equivalence import check_equivalence
+from novatensor.adapters.configs import (
+    TrainingConfig,
+    capture_original,
+    compare_candidate,
+)
 from novatensor.adapters.timing import preserved, probe_steps
 from novatensor.capabilities import probe
 from novatensor.measure import compare, compare_wall_clock, summarize
@@ -133,13 +136,22 @@ def main() -> int:
     print(f"\nbaseline fp32: {bs.median_s * 1000:.2f} ms/step, "
           f"{base.peak_vram_gb:.2f} GB peak, noise {bs.relative_dispersion:.1%}")
 
+    # Every candidate is judged against the untouched original, captured once,
+    # here, before any candidate has applied a flag or a layout.
+    reference = capture_original(
+        model, optimizer, loss_fn, device, batches[:EQUIV_BATCHES]
+    )
+
     # --- the lattice ---
     print("\n" + "=" * 76)
     print(f"{'configuration':<62}{'ms/step':>9}{'speedup':>9}")
     print("=" * 76)
 
     rows = []
-    for config in cfg.enumerate_configs(caps, model):
+    # cudnn.benchmark is a candidate only when the user's own setting is off.
+    for config in cfg.enumerate_configs(
+        caps, model, include_cudnn_benchmark=not baseline_benchmark
+    ):
         with preserved(model, optimizer):
             cfg.apply_globals(config)
             if config.channels_last:
@@ -156,22 +168,7 @@ def main() -> int:
             )
 
         with preserved(model, optimizer):
-            cfg.apply_globals(config)
-            if config.channels_last:
-                layout.apply_to_model(model)
-            eq = check_equivalence(
-                model, optimizer, batches[:EQUIV_BATCHES],
-                reference_step=cfg.make_step(
-                    model, optimizer, loss_fn, device, TrainingConfig(),
-                    backward_only=True,
-                ),
-                candidate_step=cfg.make_step(
-                    model, optimizer, loss_fn, device, config,
-                    backward_only=True, manual_scale=config.equiv_scale,
-                ),
-                grad_scale=config.equiv_scale,
-                deviation_floor=config.deviation_floor,
-            )
+            eq = compare_candidate(model, optimizer, loss_fn, device, config, reference)
 
         if res.out_of_memory or res.error:
             print(f"{config.name:<62}{'--':>9}  "
@@ -182,7 +179,6 @@ def main() -> int:
         steady = compare(base.timings_s, res.timings_s, warmup=WARMUP,
                          baseline_label="fp32", candidate_label=config.name)
         wall = compare_wall_clock(base.timings_s, res.timings_s, warmup=WARMUP)
-        vram = (res.peak_vram_gb / max(base.peak_vram_gb, 1e-9) - 1) * 100
         print(f"{config.name:<62}{s.median_s * 1000:9.2f}"
               f"{steady.speedup:8.3f}x")
         rows.append((config, steady, wall, eq))

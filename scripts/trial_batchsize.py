@@ -27,7 +27,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
-from novatensor.adapters import configs as cfg
 from novatensor.adapters.amp import BF16
 from novatensor.adapters.batchsize import batches_available, trial_batch_size
 from novatensor.adapters.configs import TrainingConfig

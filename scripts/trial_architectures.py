@@ -36,8 +36,11 @@ import torch.nn as nn
 
 from novatensor.adapters import configs as cfg
 from novatensor.adapters import layout
-from novatensor.adapters.configs import TrainingConfig
-from novatensor.adapters.equivalence import check_equivalence
+from novatensor.adapters.configs import (
+    TrainingConfig,
+    capture_original,
+    compare_candidate,
+)
 from novatensor.adapters.timing import preserved, probe_blocks
 from novatensor.capabilities import probe
 from novatensor.measure import compare, compare_wall_clock, summarize
@@ -213,26 +216,22 @@ def main() -> int:
         bs = summarize(base.timings_s, label="fp32")
         print(f"  baseline: {bs.median_s * 1000:.2f} ms/step")
 
+        # The untouched original, captured once per architecture, before any
+        # candidate has applied a flag or a layout.
+        reference = capture_original(
+            model, opt, loss_fn, device, batches[:EQUIV_BATCHES]
+        )
+
         for config in cfg.enumerate_configs(
             caps, model, include_cudnn_benchmark=False
         ):
             with preserved(model, opt):
+                # Compared first, against the original; the candidate's settings
+                # for timing are applied only afterwards.
+                eq = compare_candidate(model, opt, loss_fn, device, config, reference)
                 cfg.apply_globals(config)
                 if config.channels_last:
                     layout.apply_to_model(model)
-                eq = check_equivalence(
-                    model, opt, batches[:EQUIV_BATCHES],
-                    reference_step=cfg.make_step(
-                        model, opt, loss_fn, device, TrainingConfig(),
-                        backward_only=True,
-                    ),
-                    candidate_step=cfg.make_step(
-                        model, opt, loss_fn, device, config,
-                        backward_only=True, manual_scale=config.equiv_scale,
-                    ),
-                    grad_scale=config.equiv_scale,
-                    deviation_floor=config.deviation_floor,
-                )
                 res = probe_blocks(
                     cfg.indexed(
                         cfg.make_step(
@@ -273,7 +272,7 @@ def main() -> int:
             print(f"  STATE LEAK: {len(drifted)} tensors changed")
             failures.append(f"{name}: weights changed")
         elif now_cl != was_cl:
-            print(f"  STATE LEAK: memory format not restored")
+            print("  STATE LEAK: memory format not restored")
             failures.append(f"{name}: layout leaked")
         else:
             print(f"  state restored ({len(initial)} tensors, layout intact)")

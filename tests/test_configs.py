@@ -9,7 +9,8 @@ from __future__ import annotations
 import pytest
 
 from novatensor.adapters import layout
-from novatensor.adapters.amp import BF16, FP16
+from novatensor.adapters.amp import BF16, FP16, AmpCandidate
+from novatensor.policy import Risk, deviation_limit
 from novatensor.adapters.configs import TrainingConfig, enumerate_configs
 from novatensor.capabilities import Capabilities
 
@@ -212,3 +213,61 @@ def test_no_benchmark_axis_without_cudnn():
         supports_tf32=True, cudnn_available=False, compile_available=False,
     )
     assert all(not cf.cudnn_benchmark for cf in enumerate_configs(c, CONV_MODEL))
+
+
+# --- precision floors: one convention for every format -----------------------
+#
+# The floor is the format's unit round-off, 2**-p, where p counts the significand
+# bits *including* the implicit leading one (bf16: 8, fp16: 11, fp32: 24). An
+# earlier version used bf16's 8 (with the implicit bit) beside fp16's 10 (without
+# it), which made fp16's floor twice too loose.
+
+# Measured on an RTX 3050 Laptop GPU; the same numbers the policy tests use.
+BF16_MEASURED = 6.21e-3
+FP16_MEASURED = 7.83e-4
+
+
+def test_stored_mantissa_bits_match_the_ieee_formats():
+    assert BF16.mantissa_bits == 7       # 1 sign, 8 exponent, 7 stored
+    assert FP16.mantissa_bits == 10      # 1 sign, 5 exponent, 10 stored
+
+
+def test_floors_are_unit_roundoff_for_every_format():
+    assert BF16.deviation_floor == pytest.approx(2.0**-8)
+    assert FP16.deviation_floor == pytest.approx(2.0**-11)
+    fp32 = AmpCandidate("fp32", "float32", needs_scaler=False)
+    assert fp32.deviation_floor == pytest.approx(2.0**-24)
+
+
+def test_bf16_is_eight_times_coarser_than_fp16():
+    """Three fewer stored bits. (Not four times: that was the mixed convention.)"""
+    assert BF16.deviation_floor / FP16.deviation_floor == pytest.approx(8.0)
+
+
+def test_measured_deviations_sit_at_the_same_multiple_of_their_own_floor():
+    """The consistency check that picks the convention.
+
+    Under one consistent definition both formats should land at a similar
+    multiple of their floor, because both are just rounding. They do, at ~1.6x.
+    Under the old mixed definition fp16 sat at 0.8x, below a floor it cannot
+    beat, which was the sign that the floor was mis-stated.
+    """
+    bf = BF16_MEASURED / BF16.deviation_floor
+    fp = FP16_MEASURED / FP16.deviation_floor
+    assert bf == pytest.approx(fp, rel=0.05)
+    assert 1.0 < fp < 2.5
+
+
+def test_measured_values_are_still_accepted_at_balanced():
+    """The corrected floor must not turn healthy formats into rejections."""
+    for measured, amp in ((BF16_MEASURED, BF16), (FP16_MEASURED, FP16)):
+        assert measured <= deviation_limit(Risk.BALANCED, amp.deviation_floor)
+
+
+def test_fp16_balanced_limit_is_tighter_than_before_the_correction():
+    """5 x 2**-11, not 5 x 2**-10: the correction never loosens the gate."""
+    limit = deviation_limit(Risk.BALANCED, FP16.deviation_floor)
+    assert limit == pytest.approx(5 * 2.0**-11)
+    assert limit < 5 * 2.0**-10
+    # and bf16's limit is exactly what it was
+    assert deviation_limit(Risk.BALANCED, BF16.deviation_floor) == pytest.approx(5 * 2.0**-8)

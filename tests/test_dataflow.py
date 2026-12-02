@@ -6,8 +6,6 @@ touch torch.
 
 from __future__ import annotations
 
-import pytest
-
 from novatensor.adapters.dataflow import LoaderSpec, candidate_specs
 from novatensor.capabilities import Capabilities
 

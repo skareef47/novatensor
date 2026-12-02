@@ -14,11 +14,15 @@ time and tells the truth.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from novatensor.adapters import layout
 from novatensor.adapters.amp import AmpCandidate, candidates_for
 from novatensor.capabilities import Capabilities
+
+if TYPE_CHECKING:  # annotations only; equivalence is imported where it is used
+    from novatensor.adapters.equivalence import ReferenceGradients
+    from novatensor.policy import EquivalenceCheck
 
 
 @dataclass(frozen=True)
@@ -122,7 +126,13 @@ def enumerate_configs(
 
 
 def apply_globals(config: TrainingConfig) -> None:
-    """Set the process-wide flags a config needs.
+    """Turn on the process-wide flags a config asks for; never turn one off.
+
+    A config's ``cudnn_benchmark=False`` means "this candidate does not enable
+    it", not "force it off". The user's own setting is the baseline everything is
+    judged against, so a candidate that silently disabled a flag the user had
+    enabled would be compared with an original running a different cuDNN
+    configuration, and would credit or blame the wrong change.
 
     Must be called inside a `timing.preserved` block, which snapshots and
     restores these flags -- they are global, so a leak would silently change
@@ -130,7 +140,8 @@ def apply_globals(config: TrainingConfig) -> None:
     """
     import torch
 
-    torch.backends.cudnn.benchmark = config.cudnn_benchmark
+    if config.cudnn_benchmark:
+        torch.backends.cudnn.benchmark = True
 
 
 def make_step(
@@ -191,3 +202,88 @@ def make_step(
 def indexed(step: Callable[[Any], Any], batches: list[Any]) -> Callable[[int], Any]:
     """Adapt a batch-taking step to the index-taking form `probe_steps` wants."""
     return lambda i: step(batches[i % len(batches)])
+
+
+# ---- judging a candidate against the untouched original -----------------------
+#
+# These live here, not in `equivalence`, because they need `TrainingConfig`,
+# `make_step` and `apply_globals`, and `equivalence` is deliberately ignorant of
+# all three: it compares whatever step functions it is handed. `equivalence` is
+# imported inside each function, which keeps the import graph one-way
+# (configs -> equivalence -> policy) and lets tests substitute its functions.
+#
+# `tune()` and the trial scripts all call these two functions. They were once
+# written out separately in each place, and the same mistake -- applying the
+# candidate's flags before building the reference -- was made in every copy.
+
+
+def capture_original(
+    model,
+    optimizer,
+    loss_fn: Callable[[Any, Any], Any],
+    device: Any,
+    batches: Sequence[Any],
+    *,
+    warmup_steps: int = 0,
+    warmup_batches: Sequence[Any] | None = None,
+) -> "ReferenceGradients":
+    """Capture the untouched original configuration's gradients, once.
+
+    Call this before any candidate has applied a flag or changed the model's
+    layout: the original runs in whatever state the caller left things.
+
+    ``warmup_steps`` full training steps (default none) run first, cycling
+    through ``warmup_batches`` (default ``batches``), so the reference is taken
+    from weights that have left random initialisation. They move the weights, and
+    the reference is captured from that moved state, so a caller that warms up
+    must wrap the call in ``preserved`` to get its model back. With no warmup the
+    model is returned exactly as found, even if a step raises.
+    """
+    from novatensor.adapters import equivalence
+
+    plain = TrainingConfig()
+    if warmup_steps:
+        pool = batches if warmup_batches is None else warmup_batches
+        warm = make_step(model, optimizer, loss_fn, device, plain)
+        for i in range(warmup_steps):
+            warm(pool[i % len(pool)])
+    return equivalence.capture_reference(
+        model, optimizer, batches,
+        reference_step=make_step(
+            model, optimizer, loss_fn, device, plain, backward_only=True
+        ),
+    )
+
+
+def compare_candidate(
+    model,
+    optimizer,
+    loss_fn: Callable[[Any, Any], Any],
+    device: Any,
+    config: TrainingConfig,
+    reference: "ReferenceGradients",
+) -> "EquivalenceCheck":
+    """Compare ``config`` with the original captured by :func:`capture_original`.
+
+    The original state is restored in full before every batch, and only then are
+    the candidate's process-wide flags and layout applied, so nothing a candidate
+    does can reach the reference or the next candidate. The original is restored
+    again afterwards, even if the candidate raises.
+    """
+    from novatensor.adapters import equivalence
+
+    def configure() -> None:
+        apply_globals(config)
+        if config.channels_last:
+            layout.apply_to_model(model)
+
+    return equivalence.compare_to_reference(
+        model, optimizer, reference,
+        candidate_step=make_step(
+            model, optimizer, loss_fn, device, config,
+            backward_only=True, manual_scale=config.equiv_scale,
+        ),
+        configure=configure,
+        grad_scale=config.equiv_scale,
+        deviation_floor=config.deviation_floor,
+    )

@@ -9,7 +9,7 @@ place where assumptions about the machine are turned into facts.
 from __future__ import annotations
 
 import platform
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,29 @@ class Capabilities:
         and advice copied from Linux benchmarks tends to be wrong here.
         """
         return self.os_name == "Windows"
+
+    def for_device(self, device_type: str) -> "Capabilities":
+        """What applies to a model that lives on ``device_type``.
+
+        :func:`probe` describes the machine, but a model sitting on the CPU of a
+        machine that also has a GPU cannot use the GPU's tensor cores, cuDNN or
+        autocast. Offering those candidates would measure CUDA configurations
+        against a CPU model. Anything that is a fact about the machine rather
+        than the device (core count, OS, torch version, compiler) is kept.
+        """
+        if device_type == self.device_type:
+            return self
+        return replace(
+            self,
+            device_type="cpu",
+            device_name=f"CPU (model is on {device_type or 'cpu'}; GPU not used)",
+            compute_capability=None,
+            total_vram_bytes=0,
+            supports_fp16=False,
+            supports_bf16=False,
+            supports_tf32=False,
+            cudnn_available=False,
+        )
 
     def summary(self) -> str:
         if not self.is_cuda:

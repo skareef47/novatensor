@@ -11,7 +11,7 @@ Two half-precision formats exist and the choice is not cosmetic:
   option on most hardware but gradients can underflow to zero, so it requires a
   GradScaler that multiplies the loss by a large factor before backward and
   divides the gradients afterwards.
-* **BF16** has 8 mantissa bits but the same exponent range as FP32, so
+* **BF16** has 7 mantissa bits but the same exponent range as FP32, so
   underflow is not a practical concern and no scaler is needed. It is less
   precise per-value and needs Ampere (sm_80) or newer.
 
@@ -38,8 +38,8 @@ class AmpCandidate:
     #: stateful GradScaler. FP16 needs one or small gradients underflow to zero;
     #: BF16 keeps FP32's exponent range and needs none.
     equiv_scale: float = 1.0
-    #: Mantissa bits in this format's significand, excluding the implicit bit.
-    #: bf16 has 8, fp16 has 10 -- bf16 buys fp32's exponent range by spending
+    #: Stored mantissa bits, excluding the implicit leading one: bf16 has 7,
+    #: fp16 has 10, fp32 has 23. bf16 buys fp32's exponent range by spending
     #: precision, so it is the coarser of the two despite being the more robust.
     mantissa_bits: int = 23
 
@@ -47,12 +47,16 @@ class AmpCandidate:
     def deviation_floor(self) -> float:
         """Smallest gradient-direction deviation this format can achieve.
 
-        One unit in the last place, 2**-mantissa_bits, is the relative
-        resolution of a single value, and no correct implementation can do
-        better. Judging a format against this rather than a fixed constant is
-        what lets one threshold be fair to both bf16 and fp16.
+        The format's unit round-off, 2**-p with p = mantissa_bits + 1 (the
+        implicit leading one counts towards precision): 2**-8 for bf16, 2**-11
+        for fp16, 2**-24 for fp32. No correct implementation can resolve a
+        single value better. Judging a format against this rather than a fixed
+        constant is what lets one threshold be fair to both bf16 and fp16.
+
+        The same convention must be used for every format. Mixing "with" and
+        "without" the implicit bit once made fp16's floor twice too loose.
         """
-        return 2.0 ** -self.mantissa_bits
+        return 2.0 ** -(self.mantissa_bits + 1)
 
     def dtype(self) -> Any:
         import torch
@@ -73,7 +77,7 @@ class AmpCandidate:
 
 
 BF16 = AmpCandidate(
-    "bf16 autocast", "bfloat16", needs_scaler=False, mantissa_bits=8
+    "bf16 autocast", "bfloat16", needs_scaler=False, mantissa_bits=7
 )
 FP16 = AmpCandidate(
     "fp16 autocast + GradScaler", "float16", needs_scaler=True,

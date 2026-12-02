@@ -29,8 +29,11 @@ from torch.utils.data import DataLoader, Dataset
 
 from novatensor.adapters import configs as cfg
 from novatensor.adapters import dataflow, layout
-from novatensor.adapters.configs import TrainingConfig
-from novatensor.adapters.equivalence import check_equivalence
+from novatensor.adapters.configs import (
+    TrainingConfig,
+    capture_original,
+    compare_candidate,
+)
 from novatensor.adapters.timing import (
     preserved,
     probe_blocks,
@@ -211,27 +214,24 @@ def main() -> int:
     print("STEP 3 - COMPUTE LATTICE (measured on the tuned loader)")
     print("=" * 76)
 
+    # The untouched original, captured once, before any candidate has applied a
+    # flag or a layout.
+    reference = capture_original(
+        model, opt, loss_fn, device, [cached] * EQUIV_BATCHES
+    )
+
     winner, winner_gain, winner_t = plain, 1.0, best_t
     for config in cfg.enumerate_configs(caps, model):
         if config.cudnn_benchmark:
             continue  # measured harmful on this machine; skip to save time
         with preserved(model, opt):
+            # Compared first, against the original. Timing then trains through
+            # the loader, which moves the weights, so it must not come first.
+            eq = compare_candidate(model, opt, loss_fn, device, config, reference)
             cfg.apply_globals(config)
             if config.channels_last:
                 layout.apply_to_model(model)
             t = time_loop(model, opt, loss_fn, best_loader, device, config)
-            eq = check_equivalence(
-                model, opt, [cached] * EQUIV_BATCHES,
-                reference_step=cfg.make_step(
-                    model, opt, loss_fn, device, plain, backward_only=True
-                ),
-                candidate_step=cfg.make_step(
-                    model, opt, loss_fn, device, config, backward_only=True,
-                    manual_scale=config.equiv_scale,
-                ),
-                grad_scale=config.equiv_scale,
-                deviation_floor=config.deviation_floor,
-            )
         r = compare(best_t, t, baseline_label="tuned", candidate_label=config.name)
         w = __import__("novatensor.measure", fromlist=["compare_wall_clock"])
         decision = should_accept(
