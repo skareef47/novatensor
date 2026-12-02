@@ -57,6 +57,14 @@ def inspect_model(model) -> LayoutSupport:
 #: level of float32 round-off rather than being bit-identical.
 FP32_REORDER_FLOOR = 2.0**-23
 
+#: The same, when cuDNN runs the convolutions in TF32 (10 mantissa bits, unit
+#: round-off 2**-11) -- the PyTorch default on Ampere and newer. NHWC kernels round
+#: TF32 differently from NCHW ones, so a layout change deviates at TF32 round-off,
+#: not float32 round-off. Measured on an RTX 3050 Laptop: ~2e-6 on a plain conv
+#: stack, 3.3e-5 with max-pool and 5.9e-4 on a six-conv network, against ~1e-7 with
+#: `torch.backends.cudnn.allow_tf32 = False`.
+TF32_REORDER_FLOOR = 2.0**-11
+
 
 def apply_to_model(model) -> None:
     """Convert a model's 4D parameters to channels_last, in place."""

@@ -61,9 +61,12 @@ convolutions in TF32 by default. The NHWC (`channels_last`) kernels then round
 differently from the NCHW ones: on an RTX 3050 Laptop the fp32 `channels_last`
 direction deviation measured about 2e-6 on a plain conv stack and 3e-5 with
 max-pool, against about 1e-7 with `torch.backends.cudnn.allow_tf32 = False`.
-`FP32_REORDER_FLOOR` assumes the latter, so the check can show `channels_last` as
-many times its floor on such GPUs. That errs on the strict side. If you change
-the floor, do it deliberately: it loosens what `tune()` accepts.
+A `channels_last` candidate is therefore judged against `TF32_REORDER_FLOOR`
+(2**-11) when cuDNN would run TF32 (CUDA device, compute capability 8.0+,
+`cudnn.allow_tf32`), and against `FP32_REORDER_FLOOR` otherwise; see
+`TrainingConfig.floor_for`. This only moves the BALANCED and AGGRESSIVE limits,
+which take the larger of an absolute value and a multiple of the floor.
+CONSERVATIVE ignores floors, so it still rejects any numerical change.
 
 ## Adding an optimization
 

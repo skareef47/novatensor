@@ -155,14 +155,17 @@ def test_candidate_matches_the_original_within_its_floor(config):
 
     eq = _compare(model, opt, loss_fn, config, ref)
 
-    limit = deviation_limit(Risk.BALANCED, config.deviation_floor)
-    _record("equivalence", config=config.name, deviation=eq.direction_deviation,
+    tf32 = cfg._cudnn_runs_tf32(DEVICE)
+    floor = config.floor_for(tf32_convolutions=tf32)
+    limit = deviation_limit(Risk.BALANCED, floor)
+    _record("equivalence", config=config.name, tf32_convolutions=tf32, floor=floor, deviation=eq.direction_deviation,
             norm_ratio=eq.norm_ratio, batches=eq.batches_compared, limit=limit,
             non_finite=eq.produced_non_finite,
             scaler_overflow_batches=eq.scaler_overflow_batches)
     assert not eq.reference_non_finite
     assert not eq.produced_non_finite
     assert eq.batches_compared == N_BATCHES
+    assert eq.expected_deviation_floor == floor      # what tune() would judge it by
     assert eq.direction_deviation <= limit, (eq.direction_deviation, limit)
     assert abs(eq.norm_ratio - 1.0) < 0.05
 

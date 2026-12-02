@@ -64,17 +64,33 @@ class TrainingConfig:
     def deviation_floor(self) -> float:
         """Smallest gradient deviation this combination could achieve.
 
+        Assumes float32 convolutions; see :meth:`floor_for` for GPUs that run them
+        in TF32.
+        """
+        return self.floor_for(tf32_convolutions=False)
+
+    def floor_for(self, *, tf32_convolutions: bool) -> float:
+        """The deviation floor, given whether cuDNN convolutions run in TF32.
+
         The coarsest component sets the floor: reordering float32 reductions
         contributes round-off at 2**-23, which is swamped by any reduced
         precision, so a combination is judged by whichever is looser.
+
+        A layout change reorders the convolution's reductions, so with TF32
+        convolutions it deviates at TF32 round-off (2**-11), not float32's. Only
+        `channels_last` gets that: `cudnn.benchmark` picks another algorithm under
+        the same TF32 setting as the baseline and measured ~1e-7.
         """
-        # cuDNN autotuning can select a different algorithm, which accumulates
-        # in a different order -- float32 round-off, same as a layout change.
-        floors = (
-            [layout.FP32_REORDER_FLOOR]
-            if (self.channels_last or self.cudnn_benchmark)
-            else []
-        )
+        floors = []
+        if self.channels_last:
+            floors.append(
+                layout.TF32_REORDER_FLOOR if tf32_convolutions
+                else layout.FP32_REORDER_FLOOR
+            )
+        elif self.cudnn_benchmark:
+            # cuDNN autotuning can select a different algorithm, which accumulates
+            # in a different order -- float32 round-off.
+            floors.append(layout.FP32_REORDER_FLOOR)
         if self.amp is not None:
             floors.append(self.amp.deviation_floor)
         return max(floors) if floors else 0.0
@@ -255,6 +271,26 @@ def capture_original(
     )
 
 
+def _cudnn_runs_tf32(device: Any) -> bool:
+    """Whether cuDNN convolutions on ``device`` would run in TF32.
+
+    That needs a CUDA device of compute capability 8.0+ and `cudnn.allow_tf32`
+    (on by default). Read, never changed: it is the user's setting. Any doubt --
+    a torch without the flag, a failing driver query -- answers False, which keeps
+    the stricter float32 floor.
+    """
+    import torch
+
+    if str(getattr(device, "type", device)).split(":")[0] != "cuda":
+        return False
+    try:
+        if not getattr(torch.backends.cudnn, "allow_tf32", False):
+            return False
+        return torch.cuda.get_device_capability(device)[0] >= 8
+    except Exception:  # noqa: BLE001 - uncertainty must not loosen a check
+        return False
+
+
 def compare_candidate(
     model,
     optimizer,
@@ -285,5 +321,7 @@ def compare_candidate(
         ),
         configure=configure,
         grad_scale=config.equiv_scale,
-        deviation_floor=config.deviation_floor,
+        deviation_floor=config.floor_for(
+            tf32_convolutions=_cudnn_runs_tf32(device)
+        ),
     )
