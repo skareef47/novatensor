@@ -47,6 +47,9 @@ your model, optimizer state and RNG are restored after every trial.
 Releases before 0.1.1 predate the reference-gradient fix (a candidate that changed
 only `channels_last` or `cudnn.benchmark` used to be compared with itself) and the
 real-GPU validation described below. Use 0.1.1 or later.
+0.1.2 additionally fixes `nt.tune()` dropping batches when given a generator, counting
+loader workers twice when estimating fetch time, and giving an unclear error for batches
+that are not `(inputs, targets)` pairs. Use 0.1.2 or later.
 
 ## Honest expectations
 
