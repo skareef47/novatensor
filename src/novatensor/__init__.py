@@ -2,8 +2,9 @@
 
 NovaTensor does not invent new ways to make PyTorch fast. Every optimization it
 applies already ships with PyTorch -- automatic mixed precision, channels_last
-memory format, cuDNN autotuning, torch.compile, DataLoader worker and prefetch
-tuning. What NovaTensor adds is finding the right combination for *your*
+memory format, cuDNN autotuning, and DataLoader worker and prefetch tuning. It
+also reports whether torch.compile can build on the machine, but does not apply
+or tune it. What NovaTensor adds is finding the right combination for *your*
 hardware, proving on your machine that each one actually helped, and refusing to
 apply the ones that did not.
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import itertools
 import sys
 import types
 from unittest import mock
@@ -114,7 +115,7 @@ def default_loader_timing(model, optimizer, loss_fn, loader, device, config, **k
 
 def run_tune(
     *, configs, loader_timing=default_loader_timing, equivalence=None,
-    machine=None, model=None, data=None, **tune_kwargs,
+    machine=None, model=None, data=None, fetch_timing=None, fixed=None, **tune_kwargs,
 ):
     """Run `tune()` with every torch-touching call replaced by a stand-in."""
     equivalence = equivalence or (lambda *a, **k: GOOD_EQUIVALENCE)
@@ -134,7 +135,10 @@ def run_tune(
         )
         patch(tune_mod, "probe", return_value=machine or caps())
         patch(tune_mod, "_time_through_loader", side_effect=loader_timing)
-        patch(timing_mod, "fixed_batches", return_value=[(1, 2), (3, 4)])
+        if fixed is None:
+            patch(timing_mod, "fixed_batches", return_value=[(1, 2), (3, 4)])
+        else:                                 # a stand-in that really consumes `data`
+            patch(timing_mod, "fixed_batches", side_effect=fixed)
         patch(timing_mod, "preserved", side_effect=lambda m, o: contextlib.nullcontext())
         patch(timing_mod, "released_memory",
               side_effect=lambda device_type: contextlib.nullcontext())
@@ -144,7 +148,7 @@ def run_tune(
         patch(cfg_mod, "apply_globals")
         if configs is not None:               # None: use the real enumeration
             patch(cfg_mod, "enumerate_configs", return_value=configs)
-        patch(dataflow_mod, "time_fetches", return_value=[0.002] * 20)
+        patch(dataflow_mod, "time_fetches", return_value=fetch_timing or [0.002] * 20)
         patch(dataflow_mod, "rebuild", side_effect=lambda loader, spec: loader)
         # The original's gradients are captured once, then every candidate is
         # compared against that; `equivalence` stands in for the comparison.
@@ -324,3 +328,59 @@ def test_for_device_cpu_drops_every_gpu_only_capability():
     assert view.compile_available == machine.compile_available
     # and the original is not altered
     assert machine.is_cuda and machine.supports_bf16
+
+
+# --- review findings: generators, batch format, worker count -----------------
+
+def consume(loader, n):
+    """Like the real `fixed_batches`: reads ``n`` batches out of ``loader``."""
+    return list(itertools.islice(loader, n))
+
+
+def test_generator_data_loses_no_batches():
+    """Reading sample batches used to consume them from the user's one-shot stream,
+    so training on `result.loader` silently skipped the first ``n_batches``."""
+    source = [(i, i * 10) for i in range(20)]
+    result = run_tune(configs=[FAST_CONFIG], data=(b for b in source),
+                      fixed=consume, n_batches=3)
+    assert list(result.loader) == source
+
+
+def test_generator_shorter_than_the_sample_still_yields_everything():
+    source = [(1, 2), (3, 4)]
+    result = run_tune(configs=[FAST_CONFIG], data=iter(source), fixed=consume,
+                      n_batches=8)
+    assert list(result.loader) == source
+
+
+def test_a_list_is_handed_back_unchanged():
+    source = [(1, 2), (3, 4), (5, 6)]
+    result = run_tune(configs=[FAST_CONFIG], data=source, fixed=consume, n_batches=2)
+    assert result.loader is source
+
+
+@pytest.mark.parametrize("bad", [{"input_ids": 1, "labels": 2}, (1, 2, 3), 5])
+def test_batches_that_are_not_input_target_pairs_fail_clearly(bad):
+    with pytest.raises(ValueError, match=r"\(inputs, targets\)"):
+        run_tune(configs=[FAST_CONFIG], data=[bad], fixed=lambda loader, n: [bad])
+
+
+class WorkerLoader(FakeLoader):
+    num_workers = 4
+
+
+def test_a_loader_that_already_has_workers_is_not_divided_by_them_twice():
+    """The fetch time was measured with 4 workers running, so it is already about
+    latency / 4. `attribute` divides by the worker count itself, so it must be
+    given the latency back, or the data cost comes out 4x too small."""
+    result = run_tune(configs=[FAST_CONFIG], data=WorkerLoader(),
+                      fetch_timing=[0.004] * 20)
+    before = result.bottleneck_before
+    assert before.data_s == pytest.approx(0.016)
+    assert before.effective_data_s == pytest.approx(0.004)
+
+
+def test_a_loader_without_workers_keeps_its_measured_fetch_time():
+    result = run_tune(configs=[FAST_CONFIG], data=FakeLoader(),
+                      fetch_timing=[0.004] * 20)
+    assert result.bottleneck_before.data_s == pytest.approx(0.004)

@@ -4,8 +4,9 @@
 
 NovaTensor does not invent new ways to make PyTorch fast. Every optimization it
 applies already ships with PyTorch: automatic mixed precision, `channels_last`
-memory format, cuDNN autotuning, `torch.compile`, and DataLoader worker and
-prefetch tuning.
+memory format, cuDNN autotuning, and DataLoader worker and prefetch tuning. It
+also reports whether `torch.compile` can build on your machine, but it does not
+apply or tune it.
 
 What NovaTensor adds is three things PyTorch does not:
 
@@ -52,16 +53,21 @@ real-GPU validation described below. Use 0.1.1 or later.
 The speedup you get is a measure of how untuned your loop was, not of how fast
 NovaTensor is:
 
-| Your current loop | Gain, as measured on an RTX 3050 |
+| Your current loop | Extra gain NovaTensor found (RTX 3050, synthetic benchmark) |
 | --- | --- |
 | PyTorch defaults: `num_workers=0`, fp32 | **~2x** end to end |
 | Loader tuned, fp32 | ~1.9x |
 | AMP already on, default loader | ~1.15x |
 | AMP + `channels_last` + tuned loader | ~1.0x (nothing left to find) |
 
-Most of that comes from mixed precision and `channels_last`, not from loader
-configuration -- see the note on synchronisation below for why an earlier
-version of this table claimed otherwise. The last row is the honest floor: if
+How that gain splits between the loader and compute depends on how expensive
+your data pipeline is, so treat the split as a property of the benchmark rather
+than of NovaTensor. In the "full stack" measurement below the loader was worth
+1.15x and mixed precision plus `channels_last` 1.94x. In a later run (2 December
+2026, the 0.1.0 source tree) on a heavier synthetic pipeline -- 62 ms to fetch
+one batch in-process -- the loader was worth 1.72x and compute 1.91x, 3.29x in
+all. See the note on synchronisation below for why an earlier version of this
+table over-stated the loader's share. Neither split is a promise about your loop. The last row is the honest floor: if
 you already know what `persistent_workers` and `channels_last` do, there is
 nothing here for you but the diagnostic.
 
@@ -87,6 +93,21 @@ rather than with the original. Re-run `scripts/trial_all.py`,
 `scripts/trial_architectures.py` and `scripts/trial_full_stack.py` on your own
 hardware to get figures you can rely on; they now use the same reference-capture
 code as `nt.tune()`.
+
+## Limitations
+
+* **Batches must be `(inputs, targets)` pairs.** `nt.tune()` measures
+  `loss_fn(model(x), y)`, so dict batches (the Hugging Face convention), bare
+  tensors and longer tuples are rejected with an error. Wrap your loader so it
+  yields a pair.
+* **`torch.compile` is reported, not applied.** NovaTensor tunes mixed
+  precision, `channels_last`, `cudnn.benchmark` and DataLoader settings only.
+* **Loader tuning needs a real `DataLoader`.** For any other iterable (a list or
+  a generator) only the compute settings are tuned. Generators are supported:
+  the batches read for measuring are replayed through `result.loader`.
+* **The published figures come from synthetic benchmarks** on one RTX 3050 laptop
+  GPU. Run `scripts/trial_full_stack.py` or `nt.tune()` on your own workload to
+  get numbers that mean something for you.
 
 ## Measured results: the full stack
 

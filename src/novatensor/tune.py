@@ -21,7 +21,9 @@ trial raises.
 
 from __future__ import annotations
 
+import collections.abc
 import contextlib
+import itertools
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
@@ -237,6 +239,26 @@ class TuneResult:
         return "\n".join(lines)
 
 
+def _check_batch_format(batch: Any) -> None:
+    """Fail early, and clearly, when batches are not ``(inputs, targets)`` pairs.
+
+    The measuring code unpacks every batch as ``x, y = batch`` and calls
+    ``model(x)``, so a dict batch (the Hugging Face convention), a bare tensor or a
+    longer tuple cannot work. Without this check they fail deep inside a trial
+    with an unrelated-looking error, or are silently mangled by tuple conversion.
+    """
+    if isinstance(batch, (tuple, list)) and len(batch) == 2:
+        return
+    raise ValueError(
+        "nt.tune() expects every batch to be an (inputs, targets) pair, as in "
+        "`for x, y in loader`, because it measures `loss_fn(model(x), y)`. "
+        f"Got {type(batch).__name__}"
+        + (f" of length {len(batch)}" if isinstance(batch, (tuple, list)) else "")
+        + ". Wrap your loader so it yields (inputs, targets), for example "
+        "`(batch['input_ids'], batch['labels'])`."
+    )
+
+
 def _is_dataloader(obj: Any) -> bool:
     """Whether loader configuration can be tuned for this data source.
 
@@ -369,7 +391,10 @@ def tune(
     optimizations, same machine; the sequence decides whether the second stage
     does anything.
 
-    ``data`` may be a DataLoader or any iterable of ``(inputs, targets)``.
+    ``data`` may be a DataLoader or any iterable of ``(inputs, targets)`` pairs;
+    dict batches are not supported (a clear error is raised). A generator is
+    handled: the batches read for measuring are replayed through
+    ``result.loader``, so none are lost.
     Loader tuning needs a real DataLoader and is skipped for anything else.
     The model, optimizer, RNG, memory format and global cuDNN flags are restored
     after every trial, including trials that raise.
@@ -408,9 +433,18 @@ def tune(
 
     say(caps.summary())
 
+    batches = fixed_batches(data, n_batches)
+    _check_batch_format(batches[0])
+    if isinstance(data, collections.abc.Iterator):
+        # A generator or other one-shot iterator has no start to return to:
+        # reading the sample batches above consumed them from the user's stream.
+        # Hand back a stream that replays them first, so training sees every batch
+        # the user supplied. (Lists and DataLoaders can be iterated again and
+        # need nothing.)
+        result.loader = itertools.chain(batches, data)
     cached = [
         tuple(t.to(device) if hasattr(t, "to") else t for t in b)
-        for b in fixed_batches(data, n_batches)
+        for b in batches
     ]
 
     # ---------------- stage 1: where does the time go ----------------
@@ -441,10 +475,17 @@ def tune(
                 f"({default_error}); leaving your setup alone")
             return result
         default_s = summarize(default_t, label="default").median_s
-        data_s = summarize(
+        fetch_s = summarize(
             dataflow.time_fetches(data, measure_steps), label="fetch"
         ).median_s
         current_spec = dataflow.describe(data)
+        # `attribute` wants the latency of ONE batch and divides by the worker
+        # count itself. What was measured is the time the consumer waits per batch,
+        # which with W workers already running in parallel is about latency / W.
+        # Dividing that again would count the workers twice, understating the
+        # data cost of any loader that already has workers. With none (the
+        # default) the factor is 1 and nothing changes.
+        data_s = fetch_s * max(1, current_spec.num_workers)
         result.bottleneck_before = attribute(
             data_s, compute_s, default_s, num_workers=current_spec.num_workers
         )
