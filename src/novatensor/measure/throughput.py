@@ -37,12 +37,23 @@ class BatchResult:
     peak_vram_bytes: int = 0
     out_of_memory: bool = False
     error: str | None = None
+    peak_reserved_bytes: int = 0
+    total_device_bytes: int = 0
 
     @property
     def ok(self) -> bool:
         return not self.out_of_memory and self.error is None and bool(
             self.step_times_s
         )
+
+    def fits_safety_margin(self, safety_margin_fraction: float = 0.10) -> bool:
+        """True if this batch size ran cleanly within the VRAM safety margin."""
+        if not self.ok:
+            return False
+        if self.total_device_bytes <= 0:
+            return True
+        observed = max(self.peak_vram_bytes, self.peak_reserved_bytes)
+        return observed <= self.total_device_bytes * (1.0 - safety_margin_fraction)
 
     @property
     def per_sample_s(self) -> tuple[float, ...]:
@@ -87,6 +98,8 @@ class BatchSizeFinding:
     #: faster.
     unreliable: tuple[int, ...] = field(default_factory=tuple)
     notes: tuple[str, ...] = field(default_factory=tuple)
+    safe_best: int = 0
+    safety_margin_fraction: float = 0.10
 
     @property
     def could_compare(self) -> bool:
@@ -129,9 +142,31 @@ class BatchSizeFinding:
         return (
             f"Changing batch size from {self.current} to {self.best} is not a "
             f"transparent optimization. It {updates} and changes the gradient "
-            f"noise scale, so the learning rate usually needs rescaling.{lr_hint} "
+            f"noise scale, so the learning rate and gradient accumulation usually "
+            f"need rescaling.{lr_hint} "
             f"Throughput says nothing about whether the resulting model is as "
             f"good, so NovaTensor reports this rather than applying it."
+        )
+
+    @property
+    def memory_safe_recommendation(self) -> str:
+        """Guidance on choosing a memory-safe batch size without altering user config."""
+        target = self.safe_best or self.best or self.largest_that_fit
+        if target <= 0:
+            return (
+                f"No tested batch size fit safely within the {self.safety_margin_fraction:.0%} "
+                f"VRAM margin."
+            )
+        if target == self.current:
+            return (
+                f"Current batch size {self.current} already fits within the "
+                f"{self.safety_margin_fraction:.0%} VRAM safety margin."
+            )
+        return (
+            f"Safe batch size within {self.safety_margin_fraction:.0%} VRAM margin: "
+            f"{target} (vs current {self.current}). Changing batch size alters "
+            f"optimization dynamics and may require adjusting gradient accumulation "
+            f"steps or learning rate."
         )
 
     def describe(self) -> str:
@@ -199,11 +234,34 @@ def candidate_sizes(
     return sorted(s for s in sizes if s >= min_size)
 
 
+def bounded_candidate_sizes(
+    current: int,
+    *,
+    min_batch_size: int = 1,
+    max_batch_size: int | None = None,
+    max_multiple: int = 8,
+) -> list[int]:
+    """Generate candidate batch sizes clamped to ``[min_batch_size, max_batch_size]``."""
+    if min_batch_size < 1:
+        raise ValueError("min_batch_size must be >= 1")
+    if max_batch_size is not None and max_batch_size < min_batch_size:
+        raise ValueError("max_batch_size must be >= min_batch_size")
+    raw = set(candidate_sizes(current, max_multiple=max_multiple, min_size=min_batch_size))
+    raw.add(min_batch_size)
+    if max_batch_size is not None:
+        raw.add(max_batch_size)
+    return sorted(
+        s for s in raw
+        if s >= min_batch_size and (max_batch_size is None or s <= max_batch_size)
+    )
+
+
 def summarize_batch_search(
     current: int,
     results: list[BatchResult],
     *,
     min_gain: float = 1.05,
+    safety_margin_fraction: float = 0.10,
 ) -> BatchSizeFinding:
     """Pick the best batch size from measured results, with significance.
 
@@ -264,8 +322,18 @@ def summarize_batch_search(
             "collect more timing blocks per trial before trusting this search"
         )
 
+    safe_usable = [r for r in usable if r.fits_safety_margin(safety_margin_fraction)]
+    if safe_usable:
+        if any(r.batch_size == best for r in safe_usable):
+            safe_best = best
+        else:
+            safe_best = max(safe_usable, key=lambda r: r.samples_per_second).batch_size
+    else:
+        safe_best = 0
+
     return BatchSizeFinding(
         current=current, results=results, best=best, speedup=best_gain,
         largest_that_fit=largest, unreliable=tuple(sorted(unreliable)),
-        notes=tuple(notes),
+        notes=tuple(notes), safe_best=safe_best,
+        safety_margin_fraction=safety_margin_fraction,
     )

@@ -1,9 +1,31 @@
 """Measurement layer: timing collection and evidence-gated comparison."""
 
 from novatensor.measure.bottleneck import Bottleneck, Constraint, attribute
+from novatensor.measure.memory import (
+    BYTES_PER_GIB,
+    BYTES_PER_KIB,
+    BYTES_PER_MIB,
+    AttributedMemory,
+    AttributionKind,
+    DiagnosticConfidence,
+    DiagnosticSeverity,
+    MemoryAttribution,
+    MemoryCandidateResult,
+    MemoryDiagnostic,
+    MemoryProfile,
+    MemoryReport,
+    MemorySnapshot,
+    PhaseMemoryProfile,
+    bytes_to_gib,
+    bytes_to_mib,
+    diagnose_memory,
+    estimate_step_growth_bytes,
+    format_bytes,
+)
 from novatensor.measure.throughput import (
     BatchResult,
     BatchSizeFinding,
+    bounded_candidate_sizes,
     candidate_sizes,
     summarize_batch_search,
 )
@@ -25,10 +47,30 @@ from novatensor.measure.stats import (
 )
 
 __all__ = [
+    "AttributedMemory",
+    "AttributionKind",
+    "BYTES_PER_GIB",
+    "BYTES_PER_KIB",
+    "BYTES_PER_MIB",
     "BatchResult",
     "BatchSizeFinding",
     "Bottleneck",
+    "DiagnosticConfidence",
+    "DiagnosticSeverity",
+    "MemoryAttribution",
+    "MemoryCandidateResult",
+    "MemoryDiagnostic",
+    "MemoryProfile",
+    "MemoryReport",
+    "MemorySnapshot",
+    "PhaseMemoryProfile",
+    "bounded_candidate_sizes",
+    "bytes_to_gib",
+    "bytes_to_mib",
     "candidate_sizes",
+    "diagnose_memory",
+    "estimate_step_growth_bytes",
+    "format_bytes",
     "summarize_batch_search",
     "Comparison",
     "Constraint",

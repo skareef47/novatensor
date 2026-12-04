@@ -198,31 +198,11 @@ MIN_WORTHWHILE_SPEEDUP = 1.02
 MIN_EQUIVALENCE_BATCHES = 3
 
 
-def should_accept(
-    steady: Comparison,
-    wall: WallClockComparison,
-    equivalence: EquivalenceCheck,
-    risk: Risk = Risk.BALANCED,
-    planned_steps: int | None = None,
-) -> Decision:
-    """Decide whether to keep an optimization, given all three forms of evidence.
-
-    The checks run cheapest-and-most-fatal first, so the reason string the user
-    reads names the *first* disqualifying fact rather than an incidental one.
-
-    ``planned_steps`` is the length of the user's real training run, when known.
-    It matters because the tuning probe is only a few dozen steps, so a one-off
-    cost like torch.compile tracing looks ruinous during tuning and is trivial
-    across a real run. Judging amortisation on the probe alone would wrongly
-    discard the single most effective optimization available.
-    """
+def _check_equivalence(equivalence: EquivalenceCheck, risk: Risk) -> Decision | None:
+    """Return a rejecting Decision if equivalence checks fail, or None if they pass."""
     tolerance = deviation_limit(risk, equivalence.expected_deviation_floor)
 
     # 0. If the reference itself is NaN/Inf there is nothing to compare against.
-    #    That is "could not verify" at every risk level -- a model that does not
-    #    train does not become safe to alter because the user asked for
-    #    aggressive -- and it is not the candidate's fault, so it is checked
-    #    before the candidate's own non-finite flag (which it would also cause).
     if equivalence.reference_non_finite:
         return Decision(
             False,
@@ -239,9 +219,7 @@ def should_accept(
             "rejected: produced NaN or Inf gradients, which would corrupt training",
         )
 
-    # 1b. A deviation or norm ratio that is itself NaN/Inf measures nothing, and
-    #     NaN in particular compares false against every limit below, so it would
-    #     fall through them all and read as a pass.
+    # 1b. A deviation or norm ratio that is itself NaN/Inf measures nothing.
     if not (
         math.isfinite(equivalence.direction_deviation)
         and math.isfinite(equivalence.norm_ratio)
@@ -252,10 +230,7 @@ def should_accept(
             "finite number, so it cannot show the maths is unchanged",
         )
 
-    # 2a. No evidence at all is never acceptable, at any risk level. Aggressive
-    #     waives *thin* evidence (rule 2), not *absent* evidence: with zero
-    #     verified batches the deviation fields hold their defaults, which read
-    #     as a perfect match, so accepting would approve a check that never ran.
+    # 2a. No evidence at all is never acceptable, at any risk level.
     if equivalence.batches_compared <= 0:
         return Decision(
             False,
@@ -264,8 +239,7 @@ def should_accept(
             "required at every risk level, aggressive included",
         )
 
-    # 2. Unverified is not the same as verified. Accepting on one or two batches
-    #    means the equivalence check was theatre.
+    # 2. Unverified is not the same as verified.
     if (
         equivalence.batches_compared < MIN_EQUIVALENCE_BATCHES
         and risk is not Risk.AGGRESSIVE
@@ -277,10 +251,7 @@ def should_accept(
             f"confident the maths is unchanged",
         )
 
-    # 2b. The equivalence measurement itself may be uninformative. Rejecting
-    #     here says "could not verify", which is different from "verified
-    #     unsafe" -- and the reason string says so, because a user who sees a
-    #     rejection deserves to know which of the two it was.
+    # 2b. The equivalence measurement itself may be uninformative.
     if not equivalence.is_well_conditioned and risk is not Risk.AGGRESSIVE:
         return Decision(
             False,
@@ -307,8 +278,7 @@ def should_accept(
             f"(raise the risk level to accept this trade)",
         )
 
-    # 3b. Direction held but magnitude moved: the update points the right way at
-    #     the wrong size, which silently rescales the learning rate.
+    # 3b. Direction held but magnitude moved.
     norm_drift = abs(equivalence.norm_ratio - 1.0)
     if norm_drift > NORM_RATIO_TOLERANCE[risk]:
         return Decision(
@@ -317,6 +287,31 @@ def should_accept(
             f"(norm ratio {equivalence.norm_ratio:.4f}), which would alter your "
             f"effective learning rate",
         )
+
+    return None
+
+
+def should_accept(
+    steady: Comparison,
+    wall: WallClockComparison,
+    equivalence: EquivalenceCheck,
+    risk: Risk = Risk.BALANCED,
+    planned_steps: int | None = None,
+) -> Decision:
+    """Decide whether to keep an optimization, given all three forms of evidence.
+
+    The checks run cheapest-and-most-fatal first, so the reason string the user
+    reads names the *first* disqualifying fact rather than an incidental one.
+
+    ``planned_steps`` is the length of the user's real training run, when known.
+    It matters because the tuning probe is only a few dozen steps, so a one-off
+    cost like torch.compile tracing looks ruinous during tuning and is trivial
+    across a real run. Judging amortisation on the probe alone would wrongly
+    discard the single most effective optimization available.
+    """
+    eq_rejection = _check_equivalence(equivalence, risk)
+    if eq_rejection is not None:
+        return eq_rejection
 
     # 4. Measured regressions and non-results. Rewriting a working training loop
     #    has a real cost in fragility and surprise, so "no proven gain" is a
@@ -432,3 +427,240 @@ def should_accept(
         f"({steady.confidence:.0%} CI [{steady.ci_low:.3f}, {steady.ci_high:.3f}]), "
         f"{deviation} across {equivalence.batches_compared} batches",
     )
+
+
+class MemoryGoal(str, Enum):
+    """Optimization objective when evaluating memory and throughput trade-offs."""
+
+    MINIMUM_MEMORY = "minimum_memory"
+    BALANCED = "balanced"
+    MAXIMUM_THROUGHPUT = "maximum_throughput"
+
+
+@dataclass(frozen=True)
+class MemoryCheck:
+    """Memory outcome of a candidate configuration relative to the baseline."""
+
+    baseline_peak_allocated_bytes: int
+    candidate_peak_allocated_bytes: int
+    baseline_peak_reserved_bytes: int = 0
+    candidate_peak_reserved_bytes: int = 0
+    total_device_bytes: int = 0
+    out_of_memory: bool = False
+    safety_margin_fraction: float = 0.10
+    baseline_out_of_memory: bool = False
+
+    @property
+    def allocated_reduction_bytes(self) -> int:
+        return self.baseline_peak_allocated_bytes - self.candidate_peak_allocated_bytes
+
+    @property
+    def allocated_reduction_fraction(self) -> float:
+        if self.baseline_peak_allocated_bytes <= 0:
+            return 0.0
+        return self.allocated_reduction_bytes / self.baseline_peak_allocated_bytes
+
+    @property
+    def reserved_reduction_bytes(self) -> int:
+        return self.baseline_peak_reserved_bytes - self.candidate_peak_reserved_bytes
+
+    @property
+    def within_safety_margin(self) -> bool:
+        if self.out_of_memory:
+            return False
+        if self.total_device_bytes <= 0:
+            return True
+        limit = self.total_device_bytes * (1.0 - self.safety_margin_fraction)
+        observed = max(
+            self.candidate_peak_allocated_bytes,
+            self.candidate_peak_reserved_bytes,
+        )
+        return observed <= limit
+
+    @property
+    def baseline_exceeded_margin(self) -> bool:
+        if self.baseline_out_of_memory:
+            return True
+        if self.total_device_bytes <= 0:
+            return False
+        limit = self.total_device_bytes * (1.0 - self.safety_margin_fraction)
+        observed = max(
+            self.baseline_peak_allocated_bytes,
+            self.baseline_peak_reserved_bytes,
+        )
+        return observed > limit
+
+
+#: Minimum relative peak allocated memory reduction considered meaningful.
+MIN_WORTHWHILE_MEMORY_REDUCTION = 0.05
+
+#: Maximum throughput slowdown tolerated under MINIMUM_MEMORY before rejecting.
+MIN_MEMORY_MAX_SLOWDOWN_SPEEDUP = 0.60
+
+
+def should_accept_memory(
+    memory: MemoryCheck,
+    equivalence: EquivalenceCheck,
+    steady: Comparison | None = None,
+    wall: WallClockComparison | None = None,
+    *,
+    risk: Risk = Risk.BALANCED,
+    goal: MemoryGoal = MemoryGoal.BALANCED,
+    planned_steps: int | None = None,
+    min_memory_reduction: float = MIN_WORTHWHILE_MEMORY_REDUCTION,
+    min_speedup_for_memory_goal: float = MIN_MEMORY_MAX_SLOWDOWN_SPEEDUP,
+) -> Decision:
+    """Decide whether to keep a candidate under a memory optimization policy.
+
+    A candidate is never accepted solely because a memory metric decreased: it
+    must also pass numerical equivalence and VRAM safety margin checks, and
+    satisfy the configured ``goal`` trade-off.
+    """
+    if memory.out_of_memory:
+        return Decision(False, "rejected: candidate ran out of GPU memory")
+
+    if not memory.within_safety_margin:
+        return Decision(
+            False,
+            f"rejected: candidate peak memory exceeds the device VRAM safety "
+            f"margin ({memory.safety_margin_fraction:.0%} headroom required)",
+        )
+
+    eq_rejection = _check_equivalence(equivalence, risk)
+    if eq_rejection is not None:
+        return eq_rejection
+
+    rescued_safety = memory.baseline_exceeded_margin and memory.within_safety_margin
+    red_frac = memory.allocated_reduction_fraction
+    red_pct = red_frac * 100.0
+
+    if goal is MemoryGoal.MAXIMUM_THROUGHPUT:
+        if steady is None or wall is None:
+            if rescued_safety:
+                return Decision(
+                    True,
+                    f"accepted: restored VRAM safety headroom ({red_pct:+.1f}% peak allocated)",
+                )
+            return Decision(
+                False,
+                "rejected: throughput evidence missing for maximum_throughput policy",
+            )
+        base_dec = should_accept(
+            steady, wall, equivalence, risk=risk, planned_steps=planned_steps,
+        )
+        if not base_dec.accept and not rescued_safety:
+            return base_dec
+        if not base_dec.accept and rescued_safety:
+            if steady.verdict is Verdict.SLOWER and steady.speedup < min_speedup_for_memory_goal:
+                return base_dec
+            return Decision(
+                True,
+                f"accepted: restored VRAM safety headroom ({red_pct:+.1f}% peak allocated)",
+            )
+        return Decision(
+            True,
+            f"{base_dec.reason}; peak allocated {red_pct:+.1f}%",
+        )
+
+    if goal is MemoryGoal.MINIMUM_MEMORY:
+        if steady is not None and steady.verdict is Verdict.UNRELIABLE and risk is not Risk.AGGRESSIVE:
+            if not rescued_safety:
+                return Decision(
+                    False,
+                    f"rejected: throughput measurement unreliable ({'; '.join(steady.notes) or 'noisy'}), "
+                    f"cannot verify trade-off at {risk.value} risk",
+                )
+        if steady is not None and steady.verdict is Verdict.SLOWER:
+            if steady.speedup < min_speedup_for_memory_goal and not rescued_safety:
+                return Decision(
+                    False,
+                    f"rejected: peak memory fell {red_pct:.1f}%, but step slowed to "
+                    f"{steady.speedup:.2f}x (below {min_speedup_for_memory_goal:.2f}x floor)",
+                )
+        if red_frac < min_memory_reduction and not rescued_safety:
+            return Decision(
+                False,
+                f"rejected: peak allocated reduction of {red_pct:.1f}% is below the "
+                f"{min_memory_reduction:.0%} threshold",
+            )
+        tp_note = (
+            f", throughput {steady.speedup:.2f}x"
+            if steady is not None
+            else ""
+        )
+        return Decision(
+            True,
+            f"accepted (minimum_memory): peak allocated reduced by {red_pct:.1f}%{tp_note}, "
+            f"equivalence verified across {equivalence.batches_compared} batches",
+        )
+
+    # MemoryGoal.BALANCED: balance memory savings and throughput.
+    if steady is not None and steady.verdict is Verdict.UNRELIABLE and risk is not Risk.AGGRESSIVE:
+        if not rescued_safety:
+            return Decision(
+                False,
+                f"rejected: measurement too noisy to verify memory/throughput balance "
+                f"({'; '.join(steady.notes) or 'insufficient samples'})",
+            )
+
+    speedup = steady.speedup if steady is not None else 1.0
+    tp_faster = (
+        steady is not None
+        and steady.verdict is Verdict.FASTER
+        and speedup >= MIN_WORTHWHILE_SPEEDUP
+        and (wall is None or wall.is_improvement or (planned_steps is not None and wall.breakeven_steps is not None and wall.breakeven_steps <= planned_steps))
+    )
+    mem_better = red_frac >= min_memory_reduction
+
+    if rescued_safety:
+        if steady is not None and steady.verdict is Verdict.SLOWER and speedup < min_speedup_for_memory_goal:
+            return Decision(
+                False,
+                f"rejected: restored safety margin but slowed to {speedup:.2f}x",
+            )
+        return Decision(
+            True,
+            f"accepted (balanced): restored VRAM safety margin ({red_pct:+.1f}% peak allocated, "
+            f"{speedup:.2f}x throughput)",
+        )
+
+    if tp_faster and red_frac >= -0.05:
+        return Decision(
+            True,
+            f"accepted (balanced): {speedup:.2f}x faster and {red_pct:+.1f}% peak allocated "
+            f"across {equivalence.batches_compared} batches",
+        )
+
+    if mem_better and (
+        steady is None
+        or steady.verdict is not Verdict.SLOWER
+        or (speedup >= 0.80 and red_frac >= 0.15)
+    ):
+        return Decision(
+            True,
+            f"accepted (balanced): {red_pct:.1f}% lower peak allocated memory at "
+            f"{speedup:.2f}x throughput across {equivalence.batches_compared} batches",
+        )
+
+    return Decision(
+        False,
+        f"rejected (balanced): {red_pct:+.1f}% peak allocated and {speedup:.2f}x throughput "
+        f"did not provide a clear balanced improvement",
+    )
+
+
+def score_memory_candidate(
+    memory: MemoryCheck,
+    speedup: float,
+    goal: MemoryGoal,
+) -> float:
+    """Higher score is better under ``goal`` for ranking accepted candidates."""
+    alloc = max(1, memory.candidate_peak_allocated_bytes)
+    if goal is MemoryGoal.MINIMUM_MEMORY:
+        # Primarily minimize peak allocated memory; break ties with throughput.
+        return -float(alloc) + speedup * 1e-3
+    if goal is MemoryGoal.MAXIMUM_THROUGHPUT:
+        return speedup
+    # BALANCED: combine memory savings ratio and speedup.
+    savings_factor = 1.0 + max(-0.5, memory.allocated_reduction_fraction)
+    return savings_factor * max(0.1, speedup)

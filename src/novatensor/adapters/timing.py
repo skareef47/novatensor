@@ -40,16 +40,31 @@ def _is_channels_last(model) -> bool:
     return False
 
 
-def synchronize(device_type: str) -> None:
+def synchronize(device_type: str, device: Any = None) -> None:
     """Block until queued GPU work has finished. No-op on CPU."""
     if device_type == "cuda":
         import torch
 
-        torch.cuda.synchronize()
+        if device is not None:
+            torch.cuda.synchronize(device)
+        else:
+            torch.cuda.synchronize()
+
+
+def _release_cuda_cache(device_type: str, device: Any = None) -> None:
+    gc.collect()
+    if device_type == "cuda":
+        import torch
+
+        torch.cuda.empty_cache()
+        if device is not None:
+            torch.cuda.reset_peak_memory_stats(device)
+        else:
+            torch.cuda.reset_peak_memory_stats()
 
 
 @contextmanager
-def released_memory(device_type: str) -> Iterator[None]:
+def released_memory(device_type: str, device: Any = None) -> Iterator[None]:
     """Release cached allocations around a trial that may run out of memory.
 
     On a 4 GB card, a failed trial that leaves tensors reachable removes that
@@ -61,15 +76,11 @@ def released_memory(device_type: str) -> Iterator[None]:
     driver, which is slow and defeats the caching allocator. We call it only at
     trial boundaries, never inside a timed region.
     """
+    _release_cuda_cache(device_type, device)
     try:
         yield
     finally:
-        gc.collect()
-        if device_type == "cuda":
-            import torch
-
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats()
+        _release_cuda_cache(device_type, device)
 
 
 @dataclass
@@ -96,6 +107,8 @@ class TrainingSnapshot:
     #: notice.
     cudnn_benchmark: bool = False
     cudnn_deterministic: bool = False
+    was_checkpointed: bool = False
+    training_modes: dict[str, bool] | None = None
 
     @classmethod
     def capture(cls, model, optimizer) -> "TrainingSnapshot":
@@ -103,10 +116,25 @@ class TrainingSnapshot:
 
         import torch
 
+        from novatensor.adapters import checkpointing
+
+        was_ckpt = checkpointing.is_applied(model) if hasattr(model, "modules") else False
+        modes: dict[str, bool] | None = None
+        if hasattr(model, "named_modules"):
+            modes = {
+                name: bool(mod.training)
+                for name, mod in model.named_modules()
+                if hasattr(mod, "training")
+            }
+        elif hasattr(model, "training"):
+            modes = {"": bool(model.training)}
+
         return cls(
             was_channels_last=_is_channels_last(model),
             cudnn_benchmark=bool(torch.backends.cudnn.benchmark),
             cudnn_deterministic=bool(torch.backends.cudnn.deterministic),
+            was_checkpointed=was_ckpt,
+            training_modes=modes,
             # deepcopy, not .state_dict(): state_dict returns references to the
             # live tensors, so without copying, "restoring" would write the
             # trial's own mutated weights back over themselves.
@@ -120,6 +148,21 @@ class TrainingSnapshot:
 
     def restore(self, model, optimizer) -> None:
         import torch
+
+        from novatensor.adapters import checkpointing
+
+        if not self.was_checkpointed and hasattr(model, "modules"):
+            checkpointing.restore_model(model)
+
+        if self.training_modes is not None:
+            if hasattr(model, "named_modules"):
+                named = dict(model.named_modules())
+                for name, mode in self.training_modes.items():
+                    mod = named.get(name)
+                    if mod is not None and hasattr(mod, "train"):
+                        mod.train(mode)
+            elif "" in self.training_modes and hasattr(model, "train"):
+                model.train(self.training_modes[""])
 
         # Layout first: load_state_dict preserves the destination's strides, so
         # the conversion has to happen before the values are written back.
@@ -163,10 +206,32 @@ class ProbeResult:
     steps_completed: int
     out_of_memory: bool = False
     error: str | None = None
+    peak_reserved_bytes: int = 0
 
     @property
     def peak_vram_gb(self) -> float:
         return self.peak_vram_bytes / 1024**3
+
+    @property
+    def peak_reserved_gb(self) -> float:
+        return self.peak_reserved_bytes / 1024**3
+
+
+def _peak_memory(device_type: str, device: Any = None) -> tuple[int, int]:
+    """Return ``(peak_allocated_bytes, peak_reserved_bytes)`` safely."""
+    if device_type != "cuda":
+        return 0, 0
+    import torch
+
+    if device is not None:
+        return (
+            int(torch.cuda.max_memory_allocated(device)),
+            int(torch.cuda.max_memory_reserved(device)),
+        )
+    return (
+        int(torch.cuda.max_memory_allocated()),
+        int(torch.cuda.max_memory_reserved()),
+    )
 
 
 def probe_steps(
@@ -175,6 +240,7 @@ def probe_steps(
     *,
     label: str,
     device_type: str = "cuda",
+    device: Any = None,
 ) -> ProbeResult:
     """Time ``n_steps`` calls of ``step_fn``, one timing per step.
 
@@ -190,45 +256,49 @@ def probe_steps(
 
     timings: list[float] = []
 
-    with released_memory(device_type):
+    with released_memory(device_type, device=device):
         if device_type == "cuda":
-            torch.cuda.reset_peak_memory_stats()
+            if device is not None:
+                torch.cuda.reset_peak_memory_stats(device)
+            else:
+                torch.cuda.reset_peak_memory_stats()
         try:
             for i in range(n_steps):
-                synchronize(device_type)
+                synchronize(device_type, device=device)
                 start = time.perf_counter()
                 step_fn(i)
-                synchronize(device_type)  # the step is not done until this returns
+                synchronize(device_type, device=device)  # the step is not done until this returns
                 timings.append(time.perf_counter() - start)
         except torch.cuda.OutOfMemoryError as exc:
+            peak_alloc, peak_res = _peak_memory(device_type, device)
             return ProbeResult(
                 label=label,
                 timings_s=tuple(timings),
-                peak_vram_bytes=(
-                    torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
-                ),
+                peak_vram_bytes=peak_alloc,
                 steps_completed=len(timings),
                 out_of_memory=True,
                 error=str(exc).splitlines()[0] if str(exc) else "CUDA out of memory",
+                peak_reserved_bytes=peak_res,
             )
         except Exception as exc:
+            peak_alloc, peak_res = _peak_memory(device_type, device)
             return ProbeResult(
                 label=label,
                 timings_s=tuple(timings),
-                peak_vram_bytes=(
-                    torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
-                ),
+                peak_vram_bytes=peak_alloc,
                 steps_completed=len(timings),
                 error=f"{type(exc).__name__}: {exc}",
+                peak_reserved_bytes=peak_res,
             )
 
-        peak = torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
+        peak_alloc, peak_res = _peak_memory(device_type, device)
 
     return ProbeResult(
         label=label,
         timings_s=tuple(timings),
-        peak_vram_bytes=peak,
+        peak_vram_bytes=peak_alloc,
         steps_completed=len(timings),
+        peak_reserved_bytes=peak_res,
     )
 
 
@@ -271,6 +341,7 @@ def probe_blocks(
     warmup: int = 8,
     label: str,
     device_type: str = "cuda",
+    device: Any = None,
 ) -> ProbeResult:
     """Time blocks of steps, synchronising only at block boundaries.
 
@@ -302,45 +373,48 @@ def probe_blocks(
     timings: list[float] = []
     step = 0
 
-    with released_memory(device_type):
+    with released_memory(device_type, device=device):
         if device_type == "cuda":
-            torch.cuda.reset_peak_memory_stats()
+            if device is not None:
+                torch.cuda.reset_peak_memory_stats(device)
+            else:
+                torch.cuda.reset_peak_memory_stats()
         try:
             for _ in range(warmup):
                 step_fn(step)
                 step += 1
-            synchronize(device_type)
+            synchronize(device_type, device=device)
 
             for _ in range(n_blocks):
-                synchronize(device_type)
+                synchronize(device_type, device=device)
                 start = time.perf_counter()
                 for _ in range(block_size):
                     step_fn(step)
                     step += 1
-                synchronize(device_type)
+                synchronize(device_type, device=device)
                 timings.append((time.perf_counter() - start) / block_size)
         except torch.cuda.OutOfMemoryError as exc:
+            peak_alloc, peak_res = _peak_memory(device_type, device)
             return ProbeResult(
                 label=label, timings_s=tuple(timings),
-                peak_vram_bytes=(
-                    torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
-                ),
+                peak_vram_bytes=peak_alloc,
                 steps_completed=step, out_of_memory=True,
                 error=str(exc).splitlines()[0] if str(exc) else "CUDA out of memory",
+                peak_reserved_bytes=peak_res,
             )
         except Exception as exc:
+            peak_alloc, peak_res = _peak_memory(device_type, device)
             return ProbeResult(
                 label=label, timings_s=tuple(timings),
-                peak_vram_bytes=(
-                    torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
-                ),
+                peak_vram_bytes=peak_alloc,
                 steps_completed=step,
                 error=f"{type(exc).__name__}: {exc}",
+                peak_reserved_bytes=peak_res,
             )
 
-        peak = torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
+        peak_alloc, peak_res = _peak_memory(device_type, device)
 
     return ProbeResult(
-        label=label, timings_s=tuple(timings), peak_vram_bytes=peak,
-        steps_completed=step,
+        label=label, timings_s=tuple(timings), peak_vram_bytes=peak_alloc,
+        steps_completed=step, peak_reserved_bytes=peak_res,
     )

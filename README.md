@@ -459,6 +459,24 @@ every accept/reject decision is unit-testable on a laptop, in CI, with no GPU
 and no PyTorch installed. PyTorch appears only in thin adapter layers that
 collect timings and apply settings.
 
+## Intelligent Memory Optimization (opt-in)
+
+NovaTensor can also profile GPU memory usage, attribute memory across parameters, buffers, gradients, optimizer state (measured) and activations/temporary intermediates (estimated), diagnose memory pressure or allocator fragmentation, and evaluate memory-saving configurations (`bf16`/`fp16` AMP, activation checkpointing, `channels_last`, and bounded batch-size search):
+
+```python
+import novatensor as nt
+
+# Standalone profiling (read-only; preserves weights, optimizer state, and RNG):
+profile = nt.profile_memory(model, optimizer, loss_fn, loader)
+
+# Opt-in memory-aware tuning (existing nt.tune(...) behavior is unchanged by default):
+result = nt.tune_memory(model, optimizer, loss_fn, loader, goal=nt.MemoryGoal.BALANCED)
+result.prepare(model)
+print(result.report())
+```
+
+Memory-reduction percentages depend on the model, optimizer, batch size, hardware, and precision support; NovaTensor never accepts a candidate solely because memory decreased if numerical equivalence or VRAM safety margins fail, and never mutates `PYTORCH_CUDA_ALLOC_CONF` in-process.
+
 ## Verified on
 
 | platform | Python | torch | numpy |

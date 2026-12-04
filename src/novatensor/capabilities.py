@@ -32,6 +32,7 @@ class Capabilities:
     #: Windows. False here means Inductor will fail at runtime, not merely be slow.
     compile_available: bool
     compile_unavailable_reason: str | None = None
+    cuda_version: str | None = None
 
     @property
     def is_cuda(self) -> bool:
@@ -82,6 +83,7 @@ class Capabilities:
             supports_bf16=False,
             supports_tf32=False,
             cudnn_available=False,
+            cuda_version=None,
         )
 
     def summary(self) -> str:
@@ -185,4 +187,5 @@ def probe() -> Capabilities:
         cudnn_available=bool(torch.backends.cudnn.is_available()),
         compile_available=compile_ok,
         compile_unavailable_reason=compile_why,
+        cuda_version=getattr(torch.version, "cuda", None),
     )

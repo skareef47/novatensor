@@ -93,19 +93,23 @@ def trial_batch_size(
 
     import torch
 
+    from novatensor.adapters import checkpointing
     from novatensor.adapters import configs as cfg
     from novatensor.adapters import layout
+    from novatensor.adapters.memory import snapshot_cuda_memory
     from novatensor.adapters.timing import preserved, released_memory, synchronize
 
     cfg_used = config or TrainingConfig()
     device_type = device.type if hasattr(device, "type") else str(device)
 
-    with released_memory(device_type), preserved(model, optimizer):
+    with released_memory(device_type, device=device), preserved(model, optimizer):
         if cfg_used.channels_last:
             layout.apply_to_model(model)
+        if cfg_used.activation_checkpointing:
+            checkpointing.apply_to_model(model)
         cfg.apply_globals(cfg_used)
         if device_type == "cuda":
-            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.reset_peak_memory_stats(device)
 
         try:
             trial_loader = rebuild_with_batch_size(loader, batch_size)
@@ -143,23 +147,24 @@ def trial_batch_size(
                 synchronize(device_type)
                 timings.append((time.perf_counter() - start) / block_size)
 
-            peak = (
-                torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
-            )
+            snap = snapshot_cuda_memory(device, label=f"batch_{batch_size}")
             return BatchResult(
                 batch_size=batch_size,
                 step_times_s=tuple(timings),
-                peak_vram_bytes=peak,
+                peak_vram_bytes=snap.peak_allocated_bytes,
+                peak_reserved_bytes=snap.peak_reserved_bytes,
+                total_device_bytes=snap.total_device_bytes,
             )
 
         except torch.cuda.OutOfMemoryError:
+            snap = snapshot_cuda_memory(device, label=f"batch_{batch_size}_oom")
             return BatchResult(
                 batch_size=batch_size,
                 step_times_s=(),
-                peak_vram_bytes=(
-                    torch.cuda.max_memory_allocated() if device_type == "cuda" else 0
-                ),
+                peak_vram_bytes=snap.peak_allocated_bytes,
                 out_of_memory=True,
+                peak_reserved_bytes=snap.peak_reserved_bytes,
+                total_device_bytes=snap.total_device_bytes,
             )
         except Exception as exc:
             return BatchResult(
@@ -168,3 +173,41 @@ def trial_batch_size(
                 out_of_memory=False,
                 error=f"{type(exc).__name__}: {exc}",
             )
+
+
+def search_batch_sizes(
+    model: Any,
+    optimizer: Any,
+    loss_fn: Callable[[Any, Any], Any],
+    loader: Any,
+    device: Any,
+    config: TrainingConfig | None = None,
+    *,
+    min_batch_size: int = 1,
+    max_batch_size: int | None = None,
+    safety_margin_fraction: float = 0.10,
+    n_blocks: int = 12,
+    block_size: int = 4,
+    warmup: int = 6,
+) -> "BatchSizeFinding":
+    """Evaluate bounded candidate batch sizes safely and return a :class:`BatchSizeFinding`."""
+    from novatensor.measure.throughput import bounded_candidate_sizes, summarize_batch_search
+
+    current = int(getattr(loader, "batch_size", 1) or 1)
+    sizes = bounded_candidate_sizes(
+        current, min_batch_size=min_batch_size, max_batch_size=max_batch_size,
+    )
+    results: list[BatchResult] = []
+    for size in sizes:
+        avail = batches_available(loader, size)
+        if avail == 0:
+            continue
+        results.append(
+            trial_batch_size(
+                model, optimizer, loss_fn, loader, device, size, config,
+                n_blocks=n_blocks, block_size=block_size, warmup=warmup,
+            )
+        )
+    return summarize_batch_search(
+        current, results, safety_margin_fraction=safety_margin_fraction,
+    )

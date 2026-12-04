@@ -14,34 +14,69 @@ is testable without a GPU.
 """
 
 from novatensor.measure import (
+    AttributedMemory,
+    AttributionKind,
     Comparison,
+    DiagnosticConfidence,
+    DiagnosticSeverity,
+    MemoryAttribution,
+    MemoryCandidateResult,
+    MemoryDiagnostic,
+    MemoryProfile,
+    MemoryReport,
+    MemorySnapshot,
     Summary,
     Verdict,
     WallClockComparison,
     compare,
     compare_wall_clock,
+    diagnose_memory,
     summarize,
 )
-from novatensor.policy import Decision, EquivalenceCheck, Risk, should_accept
-from novatensor.tune import Trial, TuneResult, tune
+from novatensor.policy import (
+    Decision,
+    EquivalenceCheck,
+    MemoryCheck,
+    MemoryGoal,
+    Risk,
+    should_accept,
+    should_accept_memory,
+)
+from novatensor.tune import Trial, TuneResult, profile_memory, tune, tune_memory
 
 #: Single source of truth for the version; pyproject.toml reads this.
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
+    "AttributedMemory",
+    "AttributionKind",
     "Comparison",
     "Decision",
+    "DiagnosticConfidence",
+    "DiagnosticSeverity",
     "EquivalenceCheck",
+    "MemoryAttribution",
+    "MemoryCandidateResult",
+    "MemoryCheck",
+    "MemoryDiagnostic",
+    "MemoryGoal",
+    "MemoryProfile",
+    "MemoryReport",
+    "MemorySnapshot",
     "Risk",
     "Summary",
     "Verdict",
     "WallClockComparison",
     "compare",
     "compare_wall_clock",
+    "diagnose_memory",
+    "profile_memory",
     "should_accept",
+    "should_accept_memory",
     "summarize",
     "Trial",
     "TuneResult",
     "tune",
+    "tune_memory",
     "__version__",
 ]

@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
-from novatensor.adapters import layout
+from novatensor.adapters import checkpointing, layout
 from novatensor.adapters.amp import AmpCandidate, candidates_for
 from novatensor.capabilities import Capabilities
 
@@ -36,6 +36,8 @@ class TrainingConfig:
     #: the candidates. The heuristic can choose badly for unusual
     #: layout/precision combinations, and when it does the cost is large.
     cudnn_benchmark: bool = False
+    #: Wrap compatible multi-layer submodules with activation checkpointing.
+    activation_checkpointing: bool = False
 
     @property
     def name(self) -> str:
@@ -46,6 +48,8 @@ class TrainingConfig:
             parts.append("channels_last")
         if self.cudnn_benchmark:
             parts.append("cudnn.benchmark")
+        if self.activation_checkpointing:
+            parts.append("activation_checkpointing")
         return " + ".join(parts) if parts else "fp32 baseline"
 
     @property
@@ -54,6 +58,7 @@ class TrainingConfig:
             self.amp is None
             and not self.channels_last
             and not self.cudnn_benchmark
+            and not self.activation_checkpointing
         )
 
     @property
@@ -100,7 +105,11 @@ class TrainingConfig:
 
 
 def enumerate_configs(
-    caps: Capabilities, model: Any, *, include_cudnn_benchmark: bool = True
+    caps: Capabilities,
+    model: Any,
+    *,
+    include_cudnn_benchmark: bool = True,
+    include_checkpointing: bool = False,
 ) -> list[TrainingConfig]:
     """Which combinations are worth measuring on this machine and model.
 
@@ -117,6 +126,7 @@ def enumerate_configs(
     """
     amps = candidates_for(caps)
     cl_ok = layout.inspect_model(model).applicable and caps.is_cuda
+    ckpt_ok = include_checkpointing and checkpointing.inspect_model(model).applicable
     bench_options = (
         (False, True) if (include_cudnn_benchmark and caps.cudnn_available)
         else (False,)
@@ -136,6 +146,21 @@ def enumerate_configs(
                 configs.append(
                     TrainingConfig(
                         amp=a, channels_last=True, cudnn_benchmark=bench
+                    )
+                )
+
+    if ckpt_ok:
+        configs.append(TrainingConfig(activation_checkpointing=True))
+        if cl_ok:
+            configs.append(
+                TrainingConfig(channels_last=True, activation_checkpointing=True)
+            )
+        for a in amps:
+            configs.append(TrainingConfig(amp=a, activation_checkpointing=True))
+            if cl_ok:
+                configs.append(
+                    TrainingConfig(
+                        amp=a, channels_last=True, activation_checkpointing=True
                     )
                 )
     return configs
@@ -183,6 +208,14 @@ def make_step(
 
     device_type = device.type if hasattr(device, "type") else str(device)
     dtype = config.amp.dtype() if config.amp is not None else None
+    use_ckpt_guard = bool(getattr(config, "activation_checkpointing", False))
+
+    def _run_backward(target_loss: Any) -> None:
+        if use_ckpt_guard:
+            with checkpointing.checkpoint_warning_guard():
+                target_loss.backward()
+        else:
+            target_loss.backward()
 
     def step(batch: Any) -> Any:
         x, y = batch
@@ -193,7 +226,7 @@ def make_step(
 
         if dtype is None:
             loss = loss_fn(model(x), y)
-            (loss * manual_scale if manual_scale != 1.0 else loss).backward()
+            _run_backward(loss * manual_scale if manual_scale != 1.0 else loss)
             if not backward_only:
                 optimizer.step()
             return loss
@@ -202,11 +235,11 @@ def make_step(
             loss = loss_fn(model(x), y)
 
         if scaler is None:
-            (loss * manual_scale if manual_scale != 1.0 else loss).backward()
+            _run_backward(loss * manual_scale if manual_scale != 1.0 else loss)
             if not backward_only:
                 optimizer.step()
         else:
-            scaler.scale(loss).backward()
+            _run_backward(scaler.scale(loss))
             if not backward_only:
                 scaler.step(optimizer)
                 scaler.update()
@@ -312,6 +345,8 @@ def compare_candidate(
         apply_globals(config)
         if config.channels_last:
             layout.apply_to_model(model)
+        if config.activation_checkpointing:
+            checkpointing.apply_to_model(model)
 
     return equivalence.compare_to_reference(
         model, optimizer, reference,

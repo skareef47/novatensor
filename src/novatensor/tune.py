@@ -28,8 +28,27 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
 from novatensor.capabilities import Capabilities, probe
-from novatensor.measure import Comparison, WallClockComparison, compare, compare_wall_clock, summarize
-from novatensor.policy import Decision, EquivalenceCheck, Risk, should_accept
+from novatensor.measure import (
+    Comparison,
+    MemoryCandidateResult,
+    MemoryProfile,
+    MemoryReport,
+    WallClockComparison,
+    compare,
+    compare_wall_clock,
+    diagnose_memory,
+    summarize,
+)
+from novatensor.policy import (
+    Decision,
+    EquivalenceCheck,
+    MemoryCheck,
+    MemoryGoal,
+    Risk,
+    score_memory_candidate,
+    should_accept,
+    should_accept_memory,
+)
 
 
 @dataclass(frozen=True)
@@ -43,6 +62,10 @@ class Trial:
     equivalence: EquivalenceCheck | None = None
     peak_vram_bytes: int = 0
     note: str | None = None
+    peak_allocated_bytes: int = 0
+    peak_reserved_bytes: int = 0
+    memory_reduction_pct: float | None = None
+    throughput_change_pct: float | None = None
 
     @property
     def accepted(self) -> bool:
@@ -82,8 +105,10 @@ class TuneResult:
     #: Reported separately from the delivered figure because the two differ
     #: whenever the data pipeline is the constraint, and the gap is the point.
     isolated_compute_speedup: float = 1.0
+    memory_report: MemoryReport | None = None
     _autocast_dtype: Any | None = None
     _scaler: Any | None = None
+    _checkpoint_targets: tuple[str, ...] = ()
 
     @property
     def accepted(self) -> list[Trial]:
@@ -91,14 +116,18 @@ class TuneResult:
 
     @property
     def expected_speedup(self) -> float:
-        """Combined speedup of the accepted optimizations, as measured.
+        """Measured speedup of the selected compute configuration.
 
-        Only the best accepted precision candidate contributes, since the
-        candidates are alternatives rather than additive. Where genuinely
-        independent optimizations are added later, this is where their measured
-        product belongs -- and it should remain a product of *measured* values,
-        never of assumed ones.
+        When :attr:`config` is set, returns the speedup measured for that exact
+        selected configuration (which under ``MemoryGoal.MINIMUM_MEMORY`` may
+        differ from the fastest accepted candidate). When ``config`` is unset,
+        falls back to the fastest accepted trial.
         """
+        if self.config is not None:
+            for t in self.accepted:
+                if t.name == self.config.name and t.steady is not None:
+                    return t.steady.speedup
+            return 1.0
         best = 1.0
         for t in self.accepted:
             if t.steady is not None:
@@ -140,7 +169,7 @@ class TuneResult:
             return model
         import torch
 
-        from novatensor.adapters import layout
+        from novatensor.adapters import checkpointing, layout
 
         if self.config.channels_last:
             layout.apply_to_model(model)
@@ -148,6 +177,8 @@ class TuneResult:
         # so a user who already turned it on keeps it.
         if self.config.cudnn_benchmark:
             torch.backends.cudnn.benchmark = True
+        if getattr(self.config, "activation_checkpointing", False):
+            checkpointing.apply_to_model(model, self._checkpoint_targets or None)
         return model
 
     def input(self, x: Any) -> Any:
@@ -172,10 +203,14 @@ class TuneResult:
 
     def backward(self, loss: Any) -> None:
         """Run backward, applying loss scaling if the accepted config needs it."""
-        if self._scaler is None:
-            loss.backward()
+        target = loss if self._scaler is None else self._scaler.scale(loss)
+        if getattr(self.config, "activation_checkpointing", False):
+            from novatensor.adapters.checkpointing import checkpoint_warning_guard
+
+            with checkpoint_warning_guard():
+                target.backward()
         else:
-            self._scaler.scale(loss).backward()
+            target.backward()
 
     def step(self, optimizer: Any) -> None:
         """Step the optimizer, going through the scaler when one is in use.
@@ -236,6 +271,9 @@ class TuneResult:
                     f"deliver nothing, because the step is waiting on data"
                 )
         lines.append(f"  total: {self.total_speedup:.2f}x (measured here)")
+        if self.memory_report is not None:
+            lines.append("")
+            lines.append(self.memory_report.describe())
         return "\n".join(lines)
 
 
@@ -356,6 +394,47 @@ def _time_through_loader(
     return timings
 
 
+def profile_memory(
+    model: Any,
+    optimizer: Any,
+    loss_fn: Callable[[Any, Any], Any],
+    data: Any,
+    *,
+    warmup_steps: int = 3,
+    measure_steps: int = 5,
+    profile_phases: bool = True,
+    enabled: bool = True,
+    n_batches: int = 8,
+) -> MemoryProfile:
+    """Profile GPU memory usage and attribution independently of optimization.
+
+    Does not alter the model, optimizer, RNG, or process-wide flags.
+    """
+    from novatensor.adapters.memory import profile_workload
+    from novatensor.adapters.timing import fixed_batches
+
+    try:
+        device = next(model.parameters()).device
+    except StopIteration:
+        raise ValueError(
+            "profile_memory() needs a model with at least one parameter"
+        ) from None
+
+    batches = fixed_batches(data, n_batches)
+    _check_batch_format(batches[0])
+    return profile_workload(
+        model,
+        optimizer,
+        loss_fn,
+        batches,
+        device=device,
+        warmup_steps=warmup_steps,
+        measure_steps=measure_steps,
+        profile_phases=profile_phases,
+        enabled=enabled,
+    )
+
+
 def tune(
     model: Any,
     optimizer: Any,
@@ -382,6 +461,80 @@ def tune(
        this is frequently the larger win and it changes no arithmetic.
     3. **Compute.** Measure the optimization lattice *through the tuned loader*,
        so the reported figure is what reaches the user's wall clock.
+
+    The order is not cosmetic. Measured on an RTX 3050, the compute lattice is
+    worth 1.95x on batches already resident on the device and about 1.16x
+    through PyTorch's default loader, because fetch and compute are serialised
+    and the GPU idles half of every step. Tuning the loader first makes the step
+    genuinely compute-bound, after which the compute work delivers 1.88x. Same
+    optimizations, same machine; the sequence decides whether the second stage
+    does anything.
+
+    ``data`` may be a DataLoader or any iterable of ``(inputs, targets)`` pairs;
+    dict batches are not supported (a clear error is raised). A generator is
+    handled: the batches read for measuring are replayed through
+    ``result.loader``, so none are lost.
+    Loader tuning needs a real DataLoader and is skipped for anything else.
+    The model, optimizer, RNG, memory format and global cuDNN flags are restored
+    after every trial, including trials that raise.
+    """
+    return _tune_impl(
+        model,
+        optimizer,
+        loss_fn,
+        data,
+        risk=risk,
+        planned_steps=planned_steps,
+        warmup_steps=warmup_steps,
+        measure_steps=measure_steps,
+        timing_warmup=timing_warmup,
+        equivalence_batches=equivalence_batches,
+        n_batches=n_batches,
+        tune_loader=tune_loader,
+        verbose=verbose,
+        optimize_memory=False,
+    )
+
+
+def _tune_impl(
+    model: Any,
+    optimizer: Any,
+    loss_fn: Callable[[Any, Any], Any],
+    data: Any,
+    *,
+    risk: Risk = Risk.BALANCED,
+    planned_steps: int | None = None,
+    warmup_steps: int = 20,
+    measure_steps: int = 20,
+    timing_warmup: int = 5,
+    equivalence_batches: int = 6,
+    n_batches: int = 8,
+    tune_loader: bool = True,
+    verbose: bool = True,
+    optimize_memory: bool = False,
+    memory_goal: MemoryGoal = MemoryGoal.BALANCED,
+    checkpointing: bool = True,
+    batch_size_search: bool = False,
+    min_batch_size: int = 1,
+    max_batch_size: int | None = None,
+    memory_safety_margin: float = 0.10,
+) -> TuneResult:
+    """Measure which optimizations help this model on this machine, and return them.
+
+    Three stages, in this order:
+
+    1. **Attribution.** Time the data pipeline alone, compute alone, and the real
+       loop, to establish which is the constraint and whether they overlap.
+    2. **Pipeline.** Search DataLoader configurations, since on an untuned loop
+       this is frequently the larger win and it changes no arithmetic.
+    3. **Compute.** Measure the optimization lattice *through the tuned loader*,
+       so the reported figure is what reaches the user's wall clock.
+
+    When ``optimize_memory=True``, additionally profiles GPU memory, attributes
+    measured vs estimated consumption, diagnoses memory bottlenecks, evaluates
+    memory-saving candidates (including activation checkpointing when
+    ``checkpointing=True``), selects under ``memory_goal``, and populates
+    ``result.memory_report``.
 
     The order is not cosmetic. Measured on an RTX 3050, the compute lattice is
     worth 1.95x on batches already resident on the device and about 1.16x
@@ -458,13 +611,37 @@ def tune(
             cfg.indexed(warm, cached),
             label="compute", device_type=device_type,
         )
-    if compute_probe.error or not compute_probe.timings_s:
+    if (compute_probe.error or not compute_probe.timings_s) and not (
+        optimize_memory and compute_probe.out_of_memory
+    ):
         say(f"baseline measurement failed ({compute_probe.error}); "
             "leaving your setup alone")
         return result
-    compute_s = summarize(compute_probe.timings_s, label="compute").median_s
+    compute_s = (
+        summarize(compute_probe.timings_s, label="compute").median_s
+        if compute_probe.timings_s
+        else 0.0
+    )
 
-    can_tune_loader = tune_loader and _is_dataloader(data)
+    baseline_profile: MemoryProfile | None = None
+    diagnostics = ()
+    if optimize_memory:
+        from novatensor.adapters.memory import profile_workload
+
+        baseline_profile = profile_workload(
+            model, optimizer, loss_fn, cached,
+            device=device, config=plain,
+            warmup_steps=max(1, min(warmup_steps, 3)),
+            measure_steps=max(3, min(measure_steps, 6)),
+            profile_phases=True, enabled=True,
+        )
+        diagnostics = diagnose_memory(
+            baseline_profile,
+            safety_margin_fraction=memory_safety_margin,
+            oom_observed=compute_probe.out_of_memory or baseline_profile.oom_occurred,
+        )
+
+    can_tune_loader = tune_loader and _is_dataloader(data) and not compute_probe.out_of_memory
     if can_tune_loader:
         with preserved(model, optimizer):
             default_t, default_error, _ = _attempt(
@@ -495,9 +672,10 @@ def tune(
     else:
         default_t = list(compute_probe.timings_s)
         default_s = compute_s
-        result.baseline_ms_per_step = compute_s * 1000
-        say(f"baseline {compute_s * 1000:.2f} ms/step "
-            "(no DataLoader to tune, so compute only)")
+        result.baseline_ms_per_step = compute_s * 1000 if compute_probe.timings_s else None
+        if compute_probe.timings_s:
+            say(f"baseline {compute_s * 1000:.2f} ms/step "
+                "(no DataLoader to tune, so compute only)")
 
     # ---------------- stage 2: the data pipeline ----------------
     best_loader, best_t, best_spec = data, default_t, None
@@ -537,12 +715,24 @@ def tune(
     # ---------------- stage 3: compute, through the tuned loader ----------------
     # cudnn.benchmark is only a candidate when the user has it off: with it already
     # on, "on" is the original, and there is nothing to measure.
+    extra_enum = {"include_checkpointing": checkpointing} if optimize_memory else {}
     candidates = cfg.enumerate_configs(
         caps, model,
         include_cudnn_benchmark=not bool(torch.backends.cudnn.benchmark),
+        **extra_enum,
     )
     if not candidates:
         say("no compute optimizations apply on this hardware")
+        if optimize_memory and baseline_profile is not None:
+            result.memory_report = _build_memory_report(
+                baseline_profile=baseline_profile,
+                diagnostics=diagnostics,
+                mem_candidates=[],
+                winner=None,
+                goal=memory_goal,
+                safety_margin=memory_safety_margin,
+                batch_size_advice="",
+            )
         return result
     say(f"measuring {len(candidates)} compute configurations")
 
@@ -562,6 +752,26 @@ def tune(
             warmup_steps=warmup_steps, warmup_batches=cached,
         )
 
+    mem_candidates: list[MemoryCandidateResult] = []
+    mem_checks: dict[str, MemoryCheck] = {}
+    iso_speedups: dict[str, float] = {}
+    base_alloc = 0
+    base_res = 0
+    total_vram = caps.total_vram_bytes
+    if baseline_profile is not None:
+        base_alloc = max(
+            baseline_profile.peak_allocated_bytes,
+            baseline_profile.baseline.peak_allocated_bytes,
+            compute_probe.peak_vram_bytes,
+        )
+        base_res = max(
+            baseline_profile.peak_reserved_bytes,
+            baseline_profile.baseline.peak_reserved_bytes,
+            compute_probe.peak_reserved_bytes,
+        )
+        if baseline_profile.baseline.total_device_bytes > 0:
+            total_vram = baseline_profile.baseline.total_device_bytes
+
     def reject(cand: TrainingConfig, error: str | None, oom: bool) -> None:
         """Record a candidate that could not be measured, and free its memory."""
         reason = (
@@ -569,6 +779,20 @@ def tune(
             else f"rejected: failed to run ({error})"
         )
         result.trials.append(Trial(name=cand.name, decision=Decision(False, reason)))
+        if optimize_memory:
+            mem_candidates.append(
+                MemoryCandidateResult(
+                    name=cand.name,
+                    accepted=False,
+                    reason=reason,
+                    baseline_peak_allocated_bytes=base_alloc,
+                    candidate_peak_allocated_bytes=0,
+                    baseline_peak_reserved_bytes=base_res,
+                    candidate_peak_reserved_bytes=0,
+                    out_of_memory=oom,
+                    error=error if not oom else None,
+                )
+            )
         say(result.trials[-1].describe())
         # Only now: the failed call's traceback, which pins its tensors, is gone.
         with released_memory(device_type):
@@ -578,11 +802,24 @@ def tune(
         if reference is None:
             # Without the original's gradients no candidate can be verified, and
             # "could not check" must never be allowed to read as "no difference".
-            result.trials.append(Trial(name=cand.name, decision=Decision(
-                False,
+            msg = (
                 "rejected: could not verify -- your original configuration's "
-                f"reference gradients could not be computed ({reference_error})",
-            )))
+                f"reference gradients could not be computed ({reference_error})"
+            )
+            result.trials.append(Trial(name=cand.name, decision=Decision(False, msg)))
+            if optimize_memory:
+                mem_candidates.append(
+                    MemoryCandidateResult(
+                        name=cand.name,
+                        accepted=False,
+                        reason=msg,
+                        baseline_peak_allocated_bytes=base_alloc,
+                        candidate_peak_allocated_bytes=0,
+                        baseline_peak_reserved_bytes=base_res,
+                        candidate_peak_reserved_bytes=0,
+                        error=reference_error,
+                    )
+                )
             say(result.trials[-1].describe())
             continue
         with preserved(model, optimizer):
@@ -598,12 +835,17 @@ def tune(
             cfg.apply_globals(cand)
             if cand.channels_last:
                 layout.apply_to_model(model)
+            if getattr(cand, "activation_checkpointing", False):
+                from novatensor.adapters import checkpointing as ckpt_mod
+
+                ckpt_mod.apply_to_model(model)
             if can_tune_loader:
                 t, res_error, res_oom = _attempt(
                     _time_through_loader,
                     model, optimizer, loss_fn, best_loader, device, cand,
                 )
                 peak = 0
+                peak_res = 0
             else:
                 probe_res = probe_blocks(
                     cfg.indexed(
@@ -616,9 +858,9 @@ def tune(
                     label=cand.name, device_type=device_type,
                 )
                 t = list(probe_res.timings_s)
-                res_error, res_oom, peak = (
+                res_error, res_oom, peak, peak_res = (
                     probe_res.error, probe_res.out_of_memory,
-                    probe_res.peak_vram_bytes,
+                    probe_res.peak_vram_bytes, probe_res.peak_reserved_bytes,
                 )
 
             # Compute in isolation as well, so the report can distinguish "this
@@ -633,47 +875,256 @@ def tune(
                 ),
                 label=f"{cand.name} (isolated)", device_type=device_type,
             )
+            if can_tune_loader and not isolated.error:
+                peak = max(peak, isolated.peak_vram_bytes)
+                peak_res = max(peak_res, isolated.peak_reserved_bytes)
 
         if res_oom or res_error or not t:
             reject(cand, res_error, res_oom)
             continue
 
-        steady = compare(best_t, t, baseline_label="tuned",
-                         candidate_label=cand.name, warmup=0)
-        wall = compare_wall_clock(best_t, t)
-        decision = should_accept(steady, wall, eq, risk, planned_steps=planned_steps)
-        trial = Trial(name=cand.name, decision=decision, steady=steady,
-                      wall=wall, equivalence=eq, peak_vram_bytes=peak)
+        steady = (
+            compare(best_t, t, baseline_label="tuned",
+                    candidate_label=cand.name, warmup=0)
+            if best_t
+            else None
+        )
+        wall = compare_wall_clock(best_t, t) if best_t else None
+
+        if optimize_memory:
+            mem_check = MemoryCheck(
+                baseline_peak_allocated_bytes=base_alloc,
+                candidate_peak_allocated_bytes=peak,
+                baseline_peak_reserved_bytes=base_res,
+                candidate_peak_reserved_bytes=peak_res,
+                total_device_bytes=total_vram,
+                out_of_memory=res_oom,
+                safety_margin_fraction=memory_safety_margin,
+                baseline_out_of_memory=bool(
+                    compute_probe.out_of_memory
+                    or (baseline_profile is not None and baseline_profile.oom_occurred)
+                ),
+            )
+            decision = should_accept_memory(
+                mem_check, eq, steady=steady, wall=wall,
+                risk=risk, goal=memory_goal, planned_steps=planned_steps,
+            )
+            mem_checks[cand.name] = mem_check
+            cand_ms = summarize(t, label=cand.name).median_s * 1000.0
+            base_ms = summarize(best_t, label="base").median_s * 1000.0 if best_t else None
+            cand_res = MemoryCandidateResult(
+                name=cand.name,
+                accepted=decision.accept,
+                reason=decision.reason,
+                baseline_peak_allocated_bytes=base_alloc,
+                candidate_peak_allocated_bytes=peak,
+                baseline_peak_reserved_bytes=base_res,
+                candidate_peak_reserved_bytes=peak_res,
+                baseline_step_ms=base_ms,
+                candidate_step_ms=cand_ms,
+                speedup=steady.speedup if steady is not None else None,
+                equivalence_summary=(
+                    f"dir_dev={eq.direction_deviation:.2e}, norm_ratio={eq.norm_ratio:.4f}"
+                ),
+            )
+            mem_candidates.append(cand_res)
+            trial = Trial(
+                name=cand.name, decision=decision, steady=steady,
+                wall=wall, equivalence=eq, peak_vram_bytes=peak,
+                peak_allocated_bytes=peak, peak_reserved_bytes=peak_res,
+                memory_reduction_pct=cand_res.allocated_reduction_pct,
+                throughput_change_pct=cand_res.throughput_change_pct,
+            )
+        else:
+            decision = should_accept(steady, wall, eq, risk, planned_steps=planned_steps)
+            trial = Trial(name=cand.name, decision=decision, steady=steady,
+                          wall=wall, equivalence=eq, peak_vram_bytes=peak)
+
         result.trials.append(trial)
         say(trial.describe())
 
-        if not isolated.error and isolated.timings_s:
+        if not isolated.error and isolated.timings_s and compute_probe.timings_s:
             iso = compare(
                 compute_probe.timings_s, isolated.timings_s,
                 baseline_label="fp32 compute", candidate_label=cand.name,
             )
             if iso.is_improvement:
-                result.isolated_compute_speedup = max(
-                    result.isolated_compute_speedup, iso.speedup
-                )
+                iso_speedups[cand.name] = iso.speedup
+                if not optimize_memory:
+                    result.isolated_compute_speedup = max(
+                        result.isolated_compute_speedup, iso.speedup
+                    )
 
     reference = None  # free its snapshot before anything else is reported
 
     winners = [
         (t, c) for t in result.accepted for c in candidates if c.name == t.name
     ]
+    best_cand: TrainingConfig | None = None
     if winners:
-        best_trial, best_cand = max(
-            winners, key=lambda tc: tc[0].steady.speedup if tc[0].steady else 0.0
-        )
+        if optimize_memory:
+            best_trial, best_cand = max(
+                winners,
+                key=lambda tc: score_memory_candidate(
+                    mem_checks[tc[0].name],
+                    tc[0].steady.speedup if tc[0].steady else 1.0,
+                    memory_goal,
+                ),
+            )
+            if can_tune_loader and best_cand.name in iso_speedups:
+                result.isolated_compute_speedup = iso_speedups[best_cand.name]
+            elif best_trial.steady is not None:
+                result.isolated_compute_speedup = best_trial.steady.speedup
+        else:
+            best_trial, best_cand = max(
+                winners, key=lambda tc: tc[0].steady.speedup if tc[0].steady else 0.0
+            )
         result.config = best_cand
         if best_cand.amp is not None:
             result._autocast_dtype = best_cand.amp.dtype()
             result._scaler = best_cand.make_scaler(device_type)
-        say(f"compute: {best_cand.name} "
-            f"({best_trial.steady.speedup:.2f}x on the tuned loader)")
+        if getattr(best_cand, "activation_checkpointing", False):
+            from novatensor.adapters import checkpointing as ckpt_mod
+
+            result._checkpoint_targets = ckpt_mod.inspect_model(model).eligible_modules
+        sp_str = (
+            f"{best_trial.steady.speedup:.2f}x on the tuned loader"
+            if best_trial.steady is not None
+            else "memory-safe winner"
+        )
+        say(f"compute: {best_cand.name} ({sp_str})")
     else:
         say("compute: nothing accepted")
 
+    batch_advice = ""
+    if optimize_memory and batch_size_search and _is_dataloader(data):
+        from novatensor.adapters.batchsize import search_batch_sizes
+
+        bs_loader = result.loader if _is_dataloader(result.loader) else data
+        bs_finding = search_batch_sizes(
+            model, optimizer, loss_fn, bs_loader, device, best_cand,
+            min_batch_size=min_batch_size, max_batch_size=max_batch_size,
+            safety_margin_fraction=memory_safety_margin,
+        )
+        batch_advice = bs_finding.memory_safe_recommendation
+        if bs_finding.semantic_warning:
+            batch_advice = f"{batch_advice} {bs_finding.semantic_warning}"
+
+    if optimize_memory and baseline_profile is not None:
+        result.memory_report = _build_memory_report(
+            baseline_profile=baseline_profile,
+            diagnostics=diagnostics,
+            mem_candidates=mem_candidates,
+            winner=best_cand,
+            goal=memory_goal,
+            safety_margin=memory_safety_margin,
+            batch_size_advice=batch_advice,
+        )
+
     say(f"total {result.total_speedup:.2f}x vs your original configuration")
     return result
+
+
+def _build_memory_report(
+    *,
+    baseline_profile: MemoryProfile,
+    diagnostics: tuple[Any, ...],
+    mem_candidates: list[MemoryCandidateResult],
+    winner: Any | None,
+    goal: MemoryGoal,
+    safety_margin: float,
+    batch_size_advice: str,
+) -> MemoryReport:
+    """Assemble the structured MemoryReport from measured baseline and experiments."""
+    accepted = [c for c in mem_candidates if c.accepted]
+    user_actions: list[str] = []
+    for d in diagnostics:
+        if d.requires_process_restart:
+            user_actions.append(d.recommendation)
+    if winner is not None:
+        user_actions.append(
+            "Call result.prepare(model), result.input(x), result.autocast(), "
+            "result.backward(loss), and result.step(optimizer) in your training loop."
+        )
+    if batch_size_advice:
+        user_actions.append(batch_size_advice)
+
+    limitations = [
+        "No universal memory reduction is guaranteed; savings depend on model, "
+        "optimizer, batch size, hardware, and precision support.",
+    ]
+    if not baseline_profile.baseline.cuda_available:
+        limitations.append("CUDA was unavailable during profiling; VRAM metrics are zero.")
+
+    safety_status = "safe"
+    if baseline_profile.oom_occurred and winner is None:
+        safety_status = "unsafe (OOM on baseline and no accepted mitigation)"
+    elif any(d.code in ("low_vram_headroom", "high_peak_allocated") for d in diagnostics) and winner is None:
+        safety_status = f"constrained (below {safety_margin:.0%} target VRAM margin)"
+    elif winner is not None:
+        safety_status = f"safe (selected configuration within {safety_margin:.0%} VRAM margin)"
+
+    val_status = (
+        f"verified ({len(accepted)} accepted, {len(mem_candidates) - len(accepted)} rejected)"
+        if mem_candidates
+        else "no candidates evaluated"
+    )
+
+    return MemoryReport(
+        environment=dict(baseline_profile.environment),
+        baseline_profile=baseline_profile,
+        diagnostics=tuple(diagnostics),
+        candidates=tuple(mem_candidates),
+        selected_configuration=winner.name if winner is not None else "fp32 baseline",
+        goal=goal.value,
+        safety_status=safety_status,
+        validation_status=val_status,
+        limitations=tuple(limitations),
+        user_actions=tuple(user_actions),
+        batch_size_advice=batch_size_advice,
+    )
+
+
+def tune_memory(
+    model: Any,
+    optimizer: Any,
+    loss_fn: Callable[[Any, Any], Any],
+    data: Any,
+    *,
+    goal: MemoryGoal = MemoryGoal.BALANCED,
+    risk: Risk = Risk.BALANCED,
+    checkpointing: bool = True,
+    batch_size_search: bool = False,
+    min_batch_size: int = 1,
+    max_batch_size: int | None = None,
+    memory_safety_margin: float = 0.10,
+    planned_steps: int | None = None,
+    warmup_steps: int = 20,
+    measure_steps: int = 20,
+    equivalence_batches: int = 6,
+    n_batches: int = 8,
+    tune_loader: bool = True,
+    verbose: bool = True,
+) -> TuneResult:
+    """Profile GPU memory, diagnose bottlenecks, and tune memory-aware configs."""
+    return _tune_impl(
+        model,
+        optimizer,
+        loss_fn,
+        data,
+        risk=risk,
+        planned_steps=planned_steps,
+        warmup_steps=warmup_steps,
+        measure_steps=measure_steps,
+        equivalence_batches=equivalence_batches,
+        n_batches=n_batches,
+        tune_loader=tune_loader,
+        verbose=verbose,
+        optimize_memory=True,
+        memory_goal=goal,
+        checkpointing=checkpointing,
+        batch_size_search=batch_size_search,
+        min_batch_size=min_batch_size,
+        max_batch_size=max_batch_size,
+        memory_safety_margin=memory_safety_margin,
+    )
