@@ -30,6 +30,11 @@ from typing import Any, Callable, Iterator
 from novatensor.capabilities import Capabilities, probe
 from novatensor.measure import (
     Comparison,
+    CompileCandidateConfig,
+    CompileCandidateResult,
+    CompileCapability,
+    CompileResult,
+    CompileVerdict,
     MemoryCandidateResult,
     MemoryProfile,
     MemoryReport,
@@ -40,6 +45,7 @@ from novatensor.measure import (
     summarize,
 )
 from novatensor.policy import (
+    MIN_WORTHWHILE_SPEEDUP,
     Decision,
     EquivalenceCheck,
     MemoryCheck,
@@ -1127,4 +1133,214 @@ def tune_memory(
         min_batch_size=min_batch_size,
         max_batch_size=max_batch_size,
         memory_safety_margin=memory_safety_margin,
+    )
+
+
+def tune_compile(
+    model: Any,
+    optimizer: Any,
+    loss_fn: Callable[[Any, Any], Any],
+    data: Any,
+    *,
+    backend: str = "inductor",
+    mode: str | None = None,
+    modes: collections.abc.Sequence[str | None] | None = None,
+    fullgraph: bool = False,
+    dynamic: bool | None = None,
+    risk: Risk = Risk.BALANCED,
+    planned_steps: int | None = None,
+    warmup_steps: int = 10,
+    compile_warmup: int = 3,
+    steady_warmup: int = 5,
+    n_blocks: int = 12,
+    block_size: int = 5,
+    equivalence_batches: int = 6,
+    n_batches: int = 8,
+    memory_safety_margin: float = 0.10,
+    min_speedup: float = MIN_WORTHWHILE_SPEEDUP,
+    verbose: bool = True,
+) -> CompileResult:
+    """Evaluate whether ``torch.compile`` helps this model on this machine.
+
+    Measures eager execution, captures compiler diagnostics, isolates
+    compilation overhead from steady-state step time, verifies numerical
+    equivalence, checks VRAM safety margins, and estimates payback steps.
+    Never modifies the caller's ``model`` or ``optimizer`` state; call
+    ``result.prepare(model)`` to obtain a compiled model only when
+    ``result.verdict is CompileVerdict.USE_COMPILED``.
+    """
+    from novatensor.adapters import configs as cfg
+    from novatensor.adapters.compile import (
+        collect_compiler_diagnostics,
+        evaluate_compile_candidate,
+        probe_compile_capability,
+    )
+    from novatensor.adapters.configs import TrainingConfig
+    from novatensor.adapters.timing import (
+        fixed_batches,
+        preserved,
+        probe_blocks,
+        to_device,
+    )
+
+    try:
+        device = next(model.parameters()).device
+    except StopIteration:
+        raise ValueError(
+            "tune_compile() needs a model with at least one parameter"
+        ) from None
+
+    caps = probe().for_device(getattr(device, "type", "cpu"))
+    device_type = "cuda" if caps.is_cuda else "cpu"
+
+    def say(msg: str) -> None:
+        if verbose:
+            print(f"[novatensor] {msg}")
+
+    batches = fixed_batches(data, n_batches)
+    _check_batch_format(batches[0])
+    result_loader = data
+    if isinstance(data, collections.abc.Iterator):
+        result_loader = itertools.chain(batches, data)
+    cached = [to_device(b, device) for b in batches]
+
+    cap = probe_compile_capability(
+        backend=backend, mode=mode, device_type=device_type,
+    )
+    say(cap.describe())
+    if not cap.available:
+        return CompileResult(
+            capabilities=caps,
+            capability=cap,
+            verdict=CompileVerdict.COMPILATION_UNAVAILABLE,
+            reason=cap.reason or "torch.compile is unavailable in this environment",
+            planned_steps=planned_steps,
+            loader=result_loader,
+        )
+
+    plain = TrainingConfig()
+    with preserved(model, optimizer):
+        eager_step = cfg.make_step(model, optimizer, loss_fn, device, plain)
+        for i in range(warmup_steps):
+            eager_step(cached[i % len(cached)])
+        eager_probe = probe_blocks(
+            cfg.indexed(eager_step, cached),
+            n_blocks=n_blocks,
+            block_size=block_size,
+            warmup=steady_warmup,
+            label="eager",
+            device_type=device_type,
+            device=device,
+        )
+
+    if eager_probe.out_of_memory or eager_probe.error or not eager_probe.timings_s:
+        reason = f"eager baseline measurement failed ({eager_probe.error or 'no timings'})"
+        say(reason)
+        return CompileResult(
+            capabilities=caps,
+            capability=cap,
+            verdict=CompileVerdict.INSUFFICIENT_EVIDENCE,
+            reason=reason,
+            eager_peak_allocated_bytes=eager_probe.peak_vram_bytes,
+            eager_peak_reserved_bytes=eager_probe.peak_reserved_bytes,
+            planned_steps=planned_steps,
+            loader=result_loader,
+        )
+
+    eager_summary = summarize(eager_probe.timings_s, label="eager")
+    say(
+        f"eager baseline: {eager_summary.median_s * 1000:.2f} ms/step "
+        f"(MAD {eager_summary.mad_s * 1000:.2f} ms)"
+    )
+
+    with preserved(model, optimizer):
+        reference, reference_error, _ = _attempt(
+            cfg.capture_original, model, optimizer, loss_fn, device,
+            cached[:equivalence_batches],
+            warmup_steps=warmup_steps, warmup_batches=cached,
+        )
+    if reference is None and reference_error:
+        say(f"reference capture note: {reference_error}")
+
+    with preserved(model, optimizer):
+        diagnostics = collect_compiler_diagnostics(model, cached[0][0])
+
+    mode_list = tuple(modes) if modes is not None else (mode,)
+    cand_configs = [
+        CompileCandidateConfig(
+            backend=backend, mode=m, fullgraph=fullgraph, dynamic=dynamic,
+        )
+        for m in mode_list
+    ]
+
+    cand_results: list[CompileCandidateResult] = []
+    for cand in cand_configs:
+        res = evaluate_compile_candidate(
+            model, optimizer, loss_fn, device, cached, cand,
+            eager_timings_s=eager_probe.timings_s,
+            eager_peak_allocated_bytes=eager_probe.peak_vram_bytes,
+            eager_peak_reserved_bytes=eager_probe.peak_reserved_bytes,
+            reference=reference,
+            total_device_bytes=caps.total_vram_bytes,
+            safety_margin_fraction=memory_safety_margin,
+            risk=risk,
+            planned_steps=planned_steps,
+            min_speedup=min_speedup,
+            compile_warmup=compile_warmup,
+            steady_warmup=steady_warmup,
+            n_blocks=n_blocks,
+            block_size=block_size,
+            diagnostics=diagnostics,
+        )
+        cand_results.append(res)
+        say(res.describe())
+
+    reference = None
+
+    accepted = [c for c in cand_results if c.verdict is CompileVerdict.USE_COMPILED]
+    if accepted:
+        winner = max(accepted, key=lambda c: c.speedup)
+        return CompileResult(
+            capabilities=caps,
+            capability=cap,
+            verdict=CompileVerdict.USE_COMPILED,
+            reason=winner.decision.reason,
+            eager_summary=eager_summary,
+            eager_peak_allocated_bytes=eager_probe.peak_vram_bytes,
+            eager_peak_reserved_bytes=eager_probe.peak_reserved_bytes,
+            selected_config=winner.config,
+            candidates=tuple(cand_results),
+            planned_steps=planned_steps,
+            loader=result_loader,
+        )
+
+    if cand_results and all(
+        c.verdict is CompileVerdict.COMPILATION_UNAVAILABLE for c in cand_results
+    ):
+        final_verdict = CompileVerdict.COMPILATION_UNAVAILABLE
+        final_reason = cand_results[0].decision.reason
+    elif any(c.verdict is CompileVerdict.KEEP_EAGER for c in cand_results):
+        final_verdict = CompileVerdict.KEEP_EAGER
+        keeper = next(c for c in cand_results if c.verdict is CompileVerdict.KEEP_EAGER)
+        final_reason = keeper.decision.reason
+    else:
+        final_verdict = CompileVerdict.INSUFFICIENT_EVIDENCE
+        final_reason = (
+            cand_results[0].decision.reason
+            if cand_results
+            else "no compilation candidates could be evaluated conclusively"
+        )
+
+    return CompileResult(
+        capabilities=caps,
+        capability=cap,
+        verdict=final_verdict,
+        reason=final_reason,
+        eager_summary=eager_summary,
+        eager_peak_allocated_bytes=eager_probe.peak_vram_bytes,
+        eager_peak_reserved_bytes=eager_probe.peak_reserved_bytes,
+        selected_config=None,
+        candidates=tuple(cand_results),
+        planned_steps=planned_steps,
+        loader=result_loader,
     )

@@ -477,6 +477,29 @@ print(result.report())
 
 Memory-reduction percentages depend on the model, optimizer, batch size, hardware, and precision support; NovaTensor never accepts a candidate solely because memory decreased if numerical equivalence or VRAM safety margins fail, and never mutates `PYTORCH_CUDA_ALLOC_CONF` in-process.
 
+## Intelligent Compilation Engine (`nt.tune_compile`)
+
+NovaTensor v0.2.0 adds controlled `torch.compile` evaluation through `nt.tune_compile(...)`:
+
+```python
+import novatensor as nt
+
+result = nt.tune_compile(
+    model,
+    optimizer,
+    loss_fn,
+    loader,
+    backend="inductor",
+    planned_steps=2000,
+)
+print(result.report())
+
+# Returns a compiled model only when verdict is USE_COMPILED; returns model unchanged otherwise
+model = result.prepare(model)
+```
+
+`nt.tune_compile(...)` probes compiler/backend support (`inductor`, `aot_eager`, `cudagraphs`, `eager`), measures eager baseline throughput and peak VRAM, separates compilation warm-up overhead from steady-state step time, checks gradient equivalence, estimates payback steps (`compile_overhead / (eager_step - compiled_step)`), captures `torch._dynamo.explain` graph-break diagnostics when available (labelled partial detection only), and recommends `USE_COMPILED`, `KEEP_EAGER`, `INSUFFICIENT_EVIDENCE`, or `COMPILATION_UNAVAILABLE`. On Windows without MSVC (`cl.exe`) or Triton, `inductor` cleanly reports `COMPILATION_UNAVAILABLE`.
+
 ## Verified on
 
 | platform | Python | torch | numpy |

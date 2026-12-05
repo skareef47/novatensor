@@ -1,6 +1,15 @@
 """Measurement layer: timing collection and evidence-gated comparison."""
 
 from novatensor.measure.bottleneck import Bottleneck, Constraint, attribute
+from novatensor.measure.compile import (
+    CompileCandidateConfig,
+    CompileCandidateResult,
+    CompileCapability,
+    CompileResult,
+    CompileVerdict,
+    CompilerDiagnostics,
+    estimate_payback_steps,
+)
 from novatensor.measure.memory import (
     BYTES_PER_GIB,
     BYTES_PER_KIB,
@@ -55,6 +64,12 @@ __all__ = [
     "BatchResult",
     "BatchSizeFinding",
     "Bottleneck",
+    "CompileCandidateConfig",
+    "CompileCandidateResult",
+    "CompileCapability",
+    "CompileResult",
+    "CompileVerdict",
+    "CompilerDiagnostics",
     "DiagnosticConfidence",
     "DiagnosticSeverity",
     "MemoryAttribution",
@@ -69,6 +84,7 @@ __all__ = [
     "bytes_to_mib",
     "candidate_sizes",
     "diagnose_memory",
+    "estimate_payback_steps",
     "estimate_step_growth_bytes",
     "format_bytes",
     "summarize_batch_search",

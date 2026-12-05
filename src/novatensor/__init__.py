@@ -17,6 +17,12 @@ from novatensor.measure import (
     AttributedMemory,
     AttributionKind,
     Comparison,
+    CompileCandidateConfig,
+    CompileCandidateResult,
+    CompileCapability,
+    CompileResult,
+    CompileVerdict,
+    CompilerDiagnostics,
     DiagnosticConfidence,
     DiagnosticSeverity,
     MemoryAttribution,
@@ -31,6 +37,7 @@ from novatensor.measure import (
     compare,
     compare_wall_clock,
     diagnose_memory,
+    estimate_payback_steps,
     summarize,
 )
 from novatensor.policy import (
@@ -39,18 +46,32 @@ from novatensor.policy import (
     MemoryCheck,
     MemoryGoal,
     Risk,
+    decide_compile,
     should_accept,
     should_accept_memory,
 )
-from novatensor.tune import Trial, TuneResult, profile_memory, tune, tune_memory
+from novatensor.tune import (
+    Trial,
+    TuneResult,
+    profile_memory,
+    tune,
+    tune_compile,
+    tune_memory,
+)
 
 #: Single source of truth for the version; pyproject.toml reads this.
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 __all__ = [
     "AttributedMemory",
     "AttributionKind",
     "Comparison",
+    "CompileCandidateConfig",
+    "CompileCandidateResult",
+    "CompileCapability",
+    "CompileResult",
+    "CompileVerdict",
+    "CompilerDiagnostics",
     "Decision",
     "DiagnosticConfidence",
     "DiagnosticSeverity",
@@ -69,7 +90,9 @@ __all__ = [
     "WallClockComparison",
     "compare",
     "compare_wall_clock",
+    "decide_compile",
     "diagnose_memory",
+    "estimate_payback_steps",
     "profile_memory",
     "should_accept",
     "should_accept_memory",
@@ -77,6 +100,7 @@ __all__ = [
     "Trial",
     "TuneResult",
     "tune",
+    "tune_compile",
     "tune_memory",
     "__version__",
 ]

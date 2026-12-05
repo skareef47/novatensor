@@ -18,6 +18,7 @@ import math
 from dataclasses import dataclass
 from enum import Enum
 
+from novatensor.measure.compile import CompileVerdict, estimate_payback_steps
 from novatensor.measure.stats import Comparison, Verdict, WallClockComparison
 
 
@@ -664,3 +665,170 @@ def score_memory_candidate(
     # BALANCED: combine memory savings ratio and speedup.
     savings_factor = 1.0 + max(-0.5, memory.allocated_reduction_fraction)
     return savings_factor * max(0.1, speedup)
+
+
+def decide_compile(
+    steady: Comparison | None,
+    equivalence: EquivalenceCheck | None,
+    *,
+    available: bool = True,
+    unavailable_reason: str | None = None,
+    compile_overhead_s: float = 0.0,
+    compiled_peak_allocated_bytes: int = 0,
+    compiled_peak_reserved_bytes: int = 0,
+    total_device_bytes: int = 0,
+    safety_margin_fraction: float = 0.10,
+    out_of_memory: bool = False,
+    error: str | None = None,
+    risk: Risk = Risk.BALANCED,
+    planned_steps: int | None = None,
+    min_speedup: float = MIN_WORTHWHILE_SPEEDUP,
+) -> tuple[CompileVerdict, Decision, int | None]:
+    """Evaluate a compiled candidate against eager execution and return ``(verdict, decision, payback_steps)``."""
+    if not available:
+        return (
+            CompileVerdict.COMPILATION_UNAVAILABLE,
+            Decision(False, unavailable_reason or "compilation unavailable on this machine"),
+            None,
+        )
+
+    if out_of_memory:
+        return (
+            CompileVerdict.KEEP_EAGER,
+            Decision(False, "rejected: compiled execution ran out of GPU memory"),
+            None,
+        )
+
+    if error is not None:
+        return (
+            CompileVerdict.KEEP_EAGER,
+            Decision(False, f"rejected: compilation or execution failed ({error})"),
+            None,
+        )
+
+    if total_device_bytes > 0:
+        limit = total_device_bytes * (1.0 - safety_margin_fraction)
+        observed = max(compiled_peak_allocated_bytes, compiled_peak_reserved_bytes)
+        if observed > limit:
+            return (
+                CompileVerdict.KEEP_EAGER,
+                Decision(
+                    False,
+                    f"rejected: compiled peak memory exceeds the device VRAM safety "
+                    f"margin ({safety_margin_fraction:.0%} headroom required)",
+                ),
+                None,
+            )
+
+    if equivalence is None:
+        return (
+            CompileVerdict.INSUFFICIENT_EVIDENCE,
+            Decision(False, "inconclusive: numerical equivalence could not be evaluated"),
+            None,
+        )
+
+    eq_rejection = _check_equivalence(equivalence, risk)
+    if eq_rejection is not None:
+        tolerance = deviation_limit(risk, equivalence.expected_deviation_floor)
+        norm_drift = abs(equivalence.norm_ratio - 1.0)
+        failed_numerics = (
+            equivalence.produced_non_finite
+            or (
+                math.isfinite(equivalence.direction_deviation)
+                and equivalence.direction_deviation > tolerance
+            )
+            or (
+                math.isfinite(equivalence.norm_ratio)
+                and norm_drift > NORM_RATIO_TOLERANCE[risk]
+            )
+        )
+        verdict = (
+            CompileVerdict.KEEP_EAGER
+            if failed_numerics
+            else CompileVerdict.INSUFFICIENT_EVIDENCE
+        )
+        return verdict, eq_rejection, None
+
+    if steady is None:
+        return (
+            CompileVerdict.INSUFFICIENT_EVIDENCE,
+            Decision(False, "inconclusive: steady-state timing comparison is missing"),
+            None,
+        )
+
+    if steady.verdict is Verdict.UNRELIABLE:
+        return (
+            CompileVerdict.INSUFFICIENT_EVIDENCE,
+            Decision(
+                False,
+                f"inconclusive: steady-state timings unreliable "
+                f"({'; '.join(steady.notes) or 'insufficient samples'})",
+            ),
+            None,
+        )
+
+    if steady.verdict is Verdict.SLOWER:
+        return (
+            CompileVerdict.KEEP_EAGER,
+            Decision(
+                False,
+                f"rejected: compiled execution is measurably slower ({steady.speedup:.3f}x, "
+                f"{steady.confidence:.0%} CI [{steady.ci_low:.3f}, {steady.ci_high:.3f}])",
+            ),
+            None,
+        )
+
+    if steady.verdict is Verdict.INDISTINGUISHABLE:
+        return (
+            CompileVerdict.KEEP_EAGER,
+            Decision(
+                False,
+                f"rejected: no measurable steady-state speedup ({steady.speedup:.3f}x, "
+                f"{steady.confidence:.0%} CI [{steady.ci_low:.3f}, {steady.ci_high:.3f}] "
+                f"includes 1.0)",
+            ),
+            None,
+        )
+
+    if steady.speedup < min_speedup:
+        return (
+            CompileVerdict.KEEP_EAGER,
+            Decision(
+                False,
+                f"rejected: steady-state gain of {(steady.speedup - 1) * 100:.1f}% "
+                f"is below the {(min_speedup - 1) * 100:.0f}% threshold",
+            ),
+            None,
+        )
+
+    payback = estimate_payback_steps(
+        compile_overhead_s,
+        steady.baseline.median_s,
+        steady.candidate.median_s,
+    )
+    if planned_steps is not None and payback is not None and payback > planned_steps:
+        return (
+            CompileVerdict.KEEP_EAGER,
+            Decision(
+                False,
+                f"rejected: compilation overhead ({compile_overhead_s:.2f}s) needs "
+                f"{payback} steps to break even, exceeding planned_steps={planned_steps}",
+            ),
+            payback,
+        )
+
+    payback_note = (
+        f", breaks even after {payback} steps"
+        if payback is not None and compile_overhead_s > 0.0
+        else ""
+    )
+    return (
+        CompileVerdict.USE_COMPILED,
+        Decision(
+            True,
+            f"accepted: {steady.speedup:.2f}x faster steady-state "
+            f"({steady.confidence:.0%} CI [{steady.ci_low:.3f}, {steady.ci_high:.3f}]), "
+            f"compile overhead {compile_overhead_s:.2f}s{payback_note}",
+        ),
+        payback,
+    )
